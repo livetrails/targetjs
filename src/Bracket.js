@@ -102,6 +102,7 @@ class Bracket extends TModel {
         this.viewport.yWest = this.y;
         this.viewport.yEast = this.y;
         this.viewport.ySouth = this.y;
+        this.viewport.flowSouth = this.y;
         
         this.viewport.container = this;
                 

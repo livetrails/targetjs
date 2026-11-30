@@ -81,7 +81,7 @@ class EventListener {
         this.windowScrollX = window.scrollX | 0;
         this.windowScrollY = window.scrollY | 0;
         
-        this.windowScrollEndTimer = 0;
+        this.containerScrollEndTimer = 0;
         
         this.scrollEndTimeStamp = {
             x: 0,
@@ -143,7 +143,7 @@ class EventListener {
             if (tmodel.hasDom() &&
                 (isScrollable(overflow) || isScrollable(overflowX) || isScrollable(overflowY))) {
 
-                this.attachTargetEvents(tmodel, 'onWindowScroll', true);
+                this.attachTargetEvents(tmodel, 'onContainerScroll', true);
             }
 
             for (const [targetName] of tmodel.externalEventMap ?? []) {
@@ -695,12 +695,12 @@ class EventListener {
                 break;
 
             case 'scroll':
-                clearTimeout(this.windowScrollEndTimer);
+                clearTimeout(this.containerScrollEndTimer);
 
-                this.windowScrollEndTimer = setTimeout(() => {
-                    this.queueWindowScrollEndEvent('x', tmodel);
-                    this.queueWindowScrollEndEvent('y', tmodel);
-                    this.windowScrollEndTimer = 0;
+                this.containerScrollEndTimer = setTimeout(() => {
+                    this.queueContainerScrollEndEvent('x', tmodel);
+                    this.queueContainerScrollEndEvent('y', tmodel);
+                    this.containerScrollEndTimer = 0;
                 }, 450);
                 
                 if (isWindowEvent) {
@@ -761,8 +761,8 @@ class EventListener {
         getRunScheduler().schedule(0, eventType);
     }
 
-    queueWindowScrollEndEvent(axis, tmodel, scrollSource = 'window') {
-        const eventType = axis === 'x' ? 'windowscrollleftend' : 'windowscrolltopend';
+    queueContainerScrollEndEvent(axis, tmodel) {
+        const eventType = axis === 'x' ? 'containerscrollleftend' : 'containerscrolltopend';
 
         this.removeScrollEndEvents(axis);
 
@@ -773,8 +773,7 @@ class EventListener {
             tmodel,
             originalEvent: undefined,
             timeStamp: TUtil.now(),
-            synthetic: true,
-            scrollSource
+            synthetic: true
         });
 
         this.eventEpoch++;
@@ -789,8 +788,8 @@ class EventListener {
     
     removeScrollEndEvents(axis) {
         const types = axis === 'x'
-            ? new Set(['scrollleftend', 'windowscrollleftend'])
-            : new Set(['scrolltopend', 'windowscrolltopend']);
+            ? new Set(['scrollleftend', 'containerscrollleftend'])
+            : new Set(['scrolltopend', 'containerscrolltopend']);
 
         this.eventQueue = this.eventQueue.filter(event => !types.has(event.eventType));
     }
@@ -864,8 +863,8 @@ class EventListener {
         this.swipeStartX = 0;
         this.swipeStartY = 0;
         this.hovered.clear(); 
-        clearTimeout(this.windowScrollEndTimer);
-        this.windowScrollEndTimer = 0;
+        clearTimeout(this.containerScrollEndTimer);
+        this.containerScrollEndTimer = 0;
         this.scrollEndTimeStamp.x = 0;
         this.scrollEndTimeStamp.y = 0;
         this.maxPointerMoveDistance = 0;
@@ -1071,7 +1070,7 @@ class EventListener {
         return this.scrollEndTimeStamp.x > 0 || this.scrollEndTimeStamp.y > 0;
     }
 
-    isWindowScrolling() {
+    isContainerScrolling() {
         return this.windowScrollEndTimer > 0;
     }
 

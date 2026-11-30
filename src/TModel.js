@@ -682,7 +682,7 @@ class TModel extends BaseModel {
         }
 
         return !!this.allTargetMap['onScroll'] || !!this.allTargetMap['onScrollLeft'] || !!this.allTargetMap['onScrollTop'] 
-                || !!this.allTargetMap['onWindowScroll']
+                || !!this.allTargetMap['onContainerScroll']
                 || (this.$dom?.getScrollTop() ?? 0) !== 0 
                 || (this.$dom?.getScrollLeft() ?? 0) !== 0;
     }
