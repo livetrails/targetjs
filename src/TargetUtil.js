@@ -50,6 +50,22 @@ class TargetUtil {
         return name.slice(start, end);
     }
 
+    // Scope the synchronous execution context; nested calls restore their caller's context.
+    static withContext(tmodel, key, run) {
+        const previousTargetName = TargetUtil.currentTargetName;
+        const previousTModel = TargetUtil.currentTModel;
+
+        TargetUtil.currentTargetName = key;
+        TargetUtil.currentTModel = tmodel;
+
+        try {
+            return run();
+        } finally {
+            TargetUtil.currentTargetName = previousTargetName;
+            TargetUtil.currentTModel = previousTModel;
+        }
+    }
+
     static bindTarget(tmodel, key, prevKey, nextKey, keyIndex) {
         let target = tmodel.targets[key];
         
@@ -119,22 +135,23 @@ class TargetUtil {
             }
 
             const wrappedMethod = function() {
-                if (!TargetData.lifecycleCoreSet.has(method)) {
-                    TargetUtil.currentTargetName = key;
-                    TargetUtil.currentTModel = tmodel;
-                }
+                const invoke = () => {
+                    this.key = cleanKey;
+                    this.value = this.val(cleanKey);
+                    this.prevTargetValue = getPrevValue();
+                    this.isPrevTargetUpdated = isPrevTargetUpdated;
 
-                this.key = cleanKey;
-                this.value = this.val(cleanKey);
-                this.prevTargetValue = getPrevValue();
-                this.isPrevTargetUpdated = isPrevTargetUpdated;
-                const result = typeof sourceMethod === 'function'
+                    const result = typeof sourceMethod === 'function'
                         ? sourceMethod.apply(this, arguments)
                         : sourceMethod;
-                lastPrevUpdateTime = getPrevUpdateTime() ?? lastPrevUpdateTime;
-                return result;
-            };
 
+                    lastPrevUpdateTime = getPrevUpdateTime() ?? lastPrevUpdateTime;
+                    return result;
+                };
+
+                return TargetData.lifecycleCoreSet.has(method) ? invoke() : TargetUtil.withContext(tmodel, key, invoke);
+            };
+            
             wrappedMethod.__targetjsSource = sourceMethod;
             target[method] = wrappedMethod;
 
@@ -142,6 +159,16 @@ class TargetUtil {
     }
 
     static shouldActivateNextTarget(tmodel, key, levelUp = 0, sideStep = 0, isImperative = false, mode = "complete",
+            updatedTModel = tmodel, updatedKey = key) {
+        if (levelUp > 4 || !tmodel) {
+            return;
+        }
+
+        return TargetUtil.withContext(tmodel, key, () =>
+            TargetUtil._shouldActivateNextTarget(tmodel, key, levelUp, sideStep, isImperative, mode, updatedTModel, updatedKey));
+    }
+
+    static _shouldActivateNextTarget(tmodel, key, levelUp = 0, sideStep = 0, isImperative = false, mode = "complete",
             updatedTModel = tmodel, updatedKey = key) {
 
         if (levelUp > 4 || !tmodel) {
@@ -1208,9 +1235,14 @@ class TargetUtil {
     }
 
     static resetSingleTargetState(tmodel, key) {
+        const wasAnimating = tmodel.animatingMap?.has(key) === true;
+
         TargetUtil.resetTargetStateOnly(tmodel, key);
 
-        tmodel.cancelAnimation();
+        if (wasAnimating) {
+            // A Web Animation can contain multiple targets; cancelling it may still affect other targets.
+            tmodel.cancelAnimation();
+        }
     }
 
     static resetRemovedChildTarget(tmodel, key, child) {

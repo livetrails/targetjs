@@ -269,7 +269,7 @@ class BaseModel {
         return this.targets['defaultStyling'] === false || this.excludeStyling() || (this.reuseDomDefinition() && !this.allStyleTargetMap);
     }    
     
-    canTargetBeActivated(key) {      
+    canTargetBeActivated(key, allowActive = false) {
         const onDomReady = this.targets.onDomReady;
 
         if (onDomReady) {
@@ -282,7 +282,7 @@ class BaseModel {
             }
         }
 
-        return !this.activeTargetMap[key];
+        return allowActive || !this.activeTargetMap[key];
     }
     
     addOnDomTarget(key) {
@@ -1156,9 +1156,9 @@ class BaseModel {
             actualOptions = value;
         }
 
-        if (this.canTargetBeActivated(key)) {
-            const resetOptions = TargetUtil.getResetOptions(actualOptions);
+        const resetOptions = TargetUtil.getResetOptions(actualOptions);
 
+        if (this.canTargetBeActivated(key, resetOptions.shouldReset)) {
             if (resetOptions.shouldReset) {
                 TargetUtil.resetTargetState(this, key, resetOptions);
             }

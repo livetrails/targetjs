@@ -282,8 +282,9 @@ class ParticleRuntime {
 
         const promise = Promise.all(executions.map(execution => this.resumeExecution(index, execution)))
             .then(results => {
-                if (results.every(Boolean)) {
-                    return this.continueActivatedSequence(index, currentTargetIndex + 1, sequenceId);
+                const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+                if (results.every(Boolean) && currentIndex >= 0) {
+                    return this.continueActivatedSequence(currentIndex, currentTargetIndex + 1, sequenceId);
                 }
             })  
             .catch(error => {
@@ -366,25 +367,29 @@ class ParticleRuntime {
             return;
         }
         
+        const state = this.tmodel.childRuntimeStates[index];
         const program = this.tmodel.childRuntimePrograms[index];
 
-        if (!program) {
+        if (!state || !program) {
             return;
         }
 
-        for (; !this.disposed && nextTargetIndex < program.length; nextTargetIndex++) { 
-            const runtimeTarget = program[nextTargetIndex];
+        for (; !this.disposed && nextTargetIndex < program.length; nextTargetIndex++) {
+            const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+            if (currentIndex < 0) {
+                return;
+            }
 
+            const runtimeTarget = program[nextTargetIndex];
             if (runtimeTarget.mode !== "deferred") {
                 break;
             }
 
-            const completed = await this.runTarget(index, runtimeTarget, nextTargetIndex, sequenceId);
-
+            const completed = await this.runTarget(currentIndex, runtimeTarget, nextTargetIndex, sequenceId);
             if (!completed) {
                 return;
-            }        
-        }   
+            }
+        }
     }
 
     resumeMainProgram(index) {
@@ -399,7 +404,12 @@ class ParticleRuntime {
         const runningExecutions = Object.values(state.executions || {}).filter(execution => execution.sequenceId === "main");
 
         Promise.all(runningExecutions.map(execution => this.resumeExecution(index, execution)))
-            .then(() => this.runProgram(index))
+            .then(() => {
+                const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+                if (currentIndex >= 0) {
+                    return this.runProgram(currentIndex);
+                }
+            })
             .catch(error => {
                 console.error(error);
             })
@@ -441,8 +451,9 @@ class ParticleRuntime {
             tmodel.pendingGpuChildRuntimeCounts[originalTargetName] = count;
         } else {
             delete tmodel.pendingGpuChildRuntimeCounts[originalTargetName];
-            getRunScheduler().schedule(1, `gpuChildRuntimeComplete-${tmodel.oid}`);
         }
+
+        getRunScheduler().scheduleOnlyIfEarlier(1, `gpuChildRuntimeComplete-${tmodel.oid}`);
 
         TargetUtil.cleanupVisibleComplete(tmodel, originalTargetName);
 
@@ -607,8 +618,9 @@ class ParticleRuntime {
         
         const state = this.tmodel.childRuntimeStates[index];
         const program = this.tmodel.childRuntimePrograms[index];
+        const child = this.tmodel.childHandles[index];
 
-        if (!state || !program) {
+        if (!state || !program || !child) {
             return;
         }
 
@@ -617,7 +629,7 @@ class ParticleRuntime {
         while (!state.cancelled && state.nextTargetIndex < program.length && program[state.nextTargetIndex].mode === "immediate") {
             const targetIndex = state.nextTargetIndex++;
 
-            immediate.push(this.runTarget(index, program[targetIndex], targetIndex, "main"));
+            immediate.push(this.runTarget(child.index, program[targetIndex], targetIndex, "main"));            
         }
 
         if (immediate.length) {
@@ -631,7 +643,7 @@ class ParticleRuntime {
         while (!state.cancelled && state.nextTargetIndex < program.length) {
             const targetIndex = state.nextTargetIndex++;
 
-            await this.runTarget(index, program[targetIndex], targetIndex, "main");
+            await this.runTarget(child.index, program[targetIndex], targetIndex, "main");
         }
     }
 
@@ -675,18 +687,18 @@ class ParticleRuntime {
         const isCancelled = () =>
             this.disposed ||
             state.cancelled ||
-            this.tmodel.childHandles[index] !== child ||
+            !child.exists() ||
             owners.get(targetName) !== ownership ||
             (owner && child.targetValues[runtimeTarget.imperativeKey] !== owner);
 
         try {
             while (!isCancelled()) {
                 if (this.isIntervalTarget(runtimeTarget)) {
-                    await this.runIntervalTarget(index, runtimeTarget, targetIndex, sequenceId, isCancelled);
+                    await this.runIntervalTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
                 } else if (runtimeTarget.renderable) {
-                    await this.runRenderTarget(index, runtimeTarget, targetIndex, sequenceId, isCancelled);
+                    await this.runRenderTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
                 } else {
-                    await this.runRuntimeTarget(index, runtimeTarget, targetIndex, sequenceId, isCancelled);
+                    await this.runRuntimeTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
                 }
 
                 if (isCancelled()) {
@@ -709,17 +721,19 @@ class ParticleRuntime {
 
             if (!sequenceId.startsWith("imperative:") &&
                 this.isTargetInLoop(runtimeTarget, child)) {
-                this.queueLoop(index, targetIndex);
+                this.queueLoop(child.index, targetIndex);
             } else if (automaticLoop) {
                 delete state.loopTargets[targetIndex];
-                this.completeIfReady(index);
+                this.completeIfReady(child.index);
             }
 
             return true;
         } finally {
             if (owners.get(targetName) === ownership) {
                 owners.delete(targetName);
-                this.queueBlockedLoops(index, targetName);
+                if (child.exists()) {
+                    this.queueBlockedLoops(child.index, targetName);
+                }
             }
 
             delete state.targetCycles[cycleKey];
@@ -1013,7 +1027,7 @@ class ParticleRuntime {
                 } : undefined
             };
 
-            this.setExecution(index, sequenceId, targetIndex, execution);
+            this.setExecution(child.index, sequenceId, targetIndex, execution);
         }
 
         while (execution.segmentIndex < execution.values.length - 1) {
@@ -1029,7 +1043,7 @@ class ParticleRuntime {
                 return;
             }
 
-            await this.animateExecution(index, execution);
+            await this.animateExecution(child.index, execution);
 
             if (execution.cancelled || isCancelled()) {
                 return;
@@ -1043,7 +1057,7 @@ class ParticleRuntime {
             execution.startTime = 0;
         }
 
-        this.clearExecution(index, sequenceId, targetIndex);
+        this.clearExecution(child.index, sequenceId, targetIndex);
     }
 
     getExecutionId(sequenceId, targetIndex) {
@@ -1092,7 +1106,7 @@ class ParticleRuntime {
                 startTime: 0
             };
 
-            this.setExecution(index, sequenceId, targetIndex, execution);
+            this.setExecution(child.index, sequenceId, targetIndex, execution);
         }
 
         await Promise.race([
@@ -1108,7 +1122,7 @@ class ParticleRuntime {
             return;
         }        
 
-        this.clearExecution(index, sequenceId, targetIndex);
+        this.clearExecution(child.index, sequenceId, targetIndex);
     }
 
     async waitForExecution(execution) {
@@ -1237,7 +1251,7 @@ class ParticleRuntime {
                 }: undefined
             };
                         
-            this.setExecution(index, sequenceId, targetIndex, execution);
+            this.setExecution(child.index, sequenceId, targetIndex, execution);
         }
 
         while (execution.segmentIndex < execution.values.length - 1) {
@@ -1253,7 +1267,7 @@ class ParticleRuntime {
                 return;
             }
 
-            await this.animateExecution(index, execution);
+            await this.animateExecution(child.index, execution);
 
             if (isCancelled() || execution.cancelled) {
                 return;
@@ -1267,7 +1281,7 @@ class ParticleRuntime {
             execution.startTime = 0;
         }
 
-        this.clearExecution(index, sequenceId, targetIndex);
+        this.clearExecution(child.index, sequenceId, targetIndex);
     }
 
     prepareRenderSegment(execution, runtimeTarget, child) {
@@ -1383,7 +1397,9 @@ class ParticleRuntime {
     }
     
     finishMainProgram(index, state) {
-        if (this.disposed || this.tmodel.childRuntimeStates[index] !== state || state.cancelled) {
+        index = this.tmodel.childRuntimeStates.indexOf(state);
+
+        if (this.disposed || index < 0 || state.cancelled) {
             return;
         }
 
@@ -1531,16 +1547,18 @@ class ParticleRuntime {
             return;
         }
         
+        const state = this.tmodel.childRuntimeStates[index];
         const program = this.tmodel.childRuntimePrograms[index];
 
-        if (this.disposed || !program || startIndex < 0 || startIndex >= program.length) {
+        if (this.disposed || !state || !program || startIndex < 0 || startIndex >= program.length) {
             return;
         }
 
         const completed = await this.runTarget(index, program[startIndex], startIndex, sequenceId);
-        
-        if (completed && !this.disposed) {
-            await this.continueActivatedSequence(index, startIndex + 1, sequenceId);
+        const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+
+        if (completed && !this.disposed && currentIndex >= 0) {
+            await this.continueActivatedSequence(currentIndex, startIndex + 1, sequenceId);
         }
     }
 
@@ -1693,7 +1711,12 @@ class ParticleRuntime {
         };
 
         const promise = Promise.resolve()
-            .then(() => this.runActivatedSequence(index, startIndex, sequenceId))
+            .then(() => {
+                const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+                if (currentIndex >= 0) {
+                    return this.runActivatedSequence(currentIndex, startIndex, sequenceId);
+                }
+            })
             .catch(error => {
                 console.error(error);
             })
@@ -1701,7 +1724,10 @@ class ParticleRuntime {
                 delete activeTargets[activationId];
 
                 if (!this.disposed) {
-                    this.completeIfReady(index);
+                    const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+                    if (currentIndex >= 0) {
+                        this.completeIfReady(currentIndex);
+                    }
                     TargetUtil.cleanupVisibleComplete(this.tmodel, state.originalTargetName);
                 }
             });

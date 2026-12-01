@@ -14,9 +14,6 @@ import { TModelFactory } from "./TModelFactory.js";
 class TargetExecutor {
     
     static prepareTarget(tmodel, key) {
-        TargetUtil.currentTargetName = key;
-        TargetUtil.currentTModel = tmodel;
-                
         if (tmodel.isExecuted(key)) {
 
             if (tmodel.getTargetCycles(key) > 1 && tmodel.getTargetCycle(key) < tmodel.getTargetCycles(key) - 1) {
@@ -34,11 +31,17 @@ class TargetExecutor {
         }
     }
     
-    static executeDeclarativeTarget(tmodel, key) { 
-        const cleanKey = TargetUtil.getTargetName(key);
-        tmodel.allTargetMap[cleanKey] = key;    
-        TargetExecutor.resolveTargetValue(tmodel, key);
-        TargetExecutor.updateTarget(tmodel, tmodel.targetValues[key], key, false);
+    static executeDeclarativeTarget(tmodel, key, { prepare = false } = {}) {
+        return TargetUtil.withContext(tmodel, key, () => {
+            if (prepare) {
+                TargetExecutor.prepareTarget(tmodel, key);
+            }
+
+            const cleanKey = TargetUtil.getTargetName(key);
+            tmodel.allTargetMap[cleanKey] = key;
+            TargetExecutor.resolveTargetValue(tmodel, key);
+            TargetExecutor.updateTarget(tmodel, tmodel.targetValues[key], key, false);
+        });
     }
     
     static assignImperativeTargetValue(tmodel, key, originalTargetName, originalTModel) {

@@ -356,6 +356,7 @@ class EventListener {
 
        this.currentEventName = lastEvent.eventName;
        this.currentEventType = lastEvent.eventType;
+
        this.currentEventTModel = lastEvent.tmodel;
        this.currentOriginalEvent = lastEvent.originalEvent;
        this.currentTouch.key = '';
@@ -441,8 +442,13 @@ class EventListener {
             return;
         }
 
-        const { type: originalName } = event;             
-        const eventItem = this.allEvents[originalName];
+        const { type: originalName } = event;
+        const missedRelease = (originalName === 'pointermove' || originalName === 'mousemove') &&
+            event.pointerType !== 'touch' && this.touchCount > 0 && event.buttons === 0;
+
+        const normalizedName = missedRelease ? (originalName === 'pointermove' ? 'pointerup' : 'mouseup') : originalName;
+
+        const eventItem = this.allEvents[normalizedName];
                                        
         if (!eventItem) {
             return;
@@ -559,17 +565,6 @@ class EventListener {
                 
             case 'mousemove':   
             case 'touchmove': {
-                if (eventName === 'mousemove' && event.pointerType !== 'touch' && this.touchCount > 0 && event.buttons === 0) {
-                    this.detachDocumentEvents('documentDragEvents');
-                    this.clearStart();
-                    this.clearEnd();
-                    this.clearTouch();
-
-                    this.touchCount = 0;
-                    this.currentHandlers.gestureTarget = undefined;
-                 
-                    this.canFindHandlers = true;
-                }    
                 touch = this.getTouch(event);
 
                 this.cursor.x = touch.x;

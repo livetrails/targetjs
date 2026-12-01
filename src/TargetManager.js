@@ -66,12 +66,11 @@ class TargetManager {
             }
             return;
         }
-        
+
         tmodel.resetScheduleTimeStamp(key);
-       
-        TargetExecutor.prepareTarget(tmodel, key);
-        TargetExecutor.executeDeclarativeTarget(tmodel, key);
-          
+
+        TargetExecutor.executeDeclarativeTarget(tmodel, key, { prepare: true });
+
         TargetUtil.shouldActivateNextTarget(tmodel, key);
     }
 

@@ -861,6 +861,7 @@ class ParticleTModel extends TModel {
         }
 
         if (this.hasDom()) {
+            const childHandles = pending.children.map(({ index }) => this.childHandles[index]);
             const particlesReady = this.particleRenderer.setParticles(this.childHandles);
 
             const renderReady = TargetParser.isExplodeChildrenTarget(key) && this.explodeCapturePromise
@@ -872,7 +873,9 @@ class ParticleTModel extends TModel {
                     return;
                 }
 
-                this.particleRuntime.markRenderReady(childIndexes);
+                const liveIndexes = childHandles.filter(child => child && child.index >= 0 && this.childHandles[child.index] === child).map(child => child.index);
+
+                this.particleRuntime.markRenderReady(liveIndexes);
             }).catch(error => console.error(error));
         }
 

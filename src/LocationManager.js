@@ -708,7 +708,7 @@ class LocationManager {
 
     checkExternalEvents(tmodel) {
         const externalEventMap = tmodel.externalEventMap;
-
+        
         if (externalEventMap?.size > 0) {
             const eventTargets = [];
             const eventMap = TargetData.allEventMap;
@@ -754,10 +754,9 @@ class LocationManager {
                 if (tmodel.targetValues[targetName]) {
                     tmodel.targetValues[targetName].status = '';
                 }
-                TargetExecutor.prepareTarget(tmodel, targetName);
-                TargetExecutor.resolveTargetValue(tmodel, targetName);
-                TargetExecutor.updateTarget(tmodel, tmodel.targetValues[targetName], targetName, false);
-
+                
+                TargetExecutor.executeDeclarativeTarget(tmodel, targetName, { prepare: true });
+                
                 const result = tmodel.val(targetName);
 
                 if (Array.isArray(result)) {
