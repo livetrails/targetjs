@@ -52,6 +52,7 @@ class TargetExecutor {
         targetValue.isImperative = true;
         targetValue.originalTargetName = originalTargetName;
         targetValue.originalTModel = originalTModel;
+        targetValue.epoch++;
 
         return targetValue;
     }

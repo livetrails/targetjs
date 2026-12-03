@@ -29,6 +29,7 @@ class ParticleRuntime {
         this.queuedLoops = new WeakMap();
         this.runningLoops = new WeakMap();
         this.imperativeCompletionFrame = undefined;
+        this.originalCompletionFrame = undefined;
         this.visibilityPaused = false;
         this.restorePending = false;
         this.propertyOwners = new WeakMap();
@@ -261,6 +262,10 @@ class ParticleRuntime {
         if (this.tmodel.pendingImperativeCompletions.size) {
             this.queueImperativeCompletion();
         }
+
+        if (this.tmodel.pendingGpuRuntimeCompletions?.size) {
+            this.queueOriginalCompletion();
+        }
     }
 
     resumeActivationSequence(index, sequenceId) {
@@ -453,18 +458,67 @@ class ParticleRuntime {
             delete tmodel.pendingGpuChildRuntimeCounts[originalTargetName];
         }
 
-        getRunScheduler().scheduleOnlyIfEarlier(1, `gpuChildRuntimeComplete-${tmodel.oid}`);
+        this.queueOriginalCompletion(originalTargetName);
+    }
 
-        TargetUtil.cleanupVisibleComplete(tmodel, originalTargetName);
+    queueOriginalCompletion(originalTargetName) {
+        if (this.disposed) {
+            return;
+        }
 
-        this.completeOriginalTarget(originalTargetName);
+        const tmodel = this.tmodel;
+        // Keep pending notifications with the model so snapshot/restore retains them.
+        const pending = tmodel.pendingGpuRuntimeCompletions ??= new Set();
+
+        if (originalTargetName !== undefined) {
+            pending.add(originalTargetName);
+        }
+
+        if (!pending.size || this.originalCompletionFrame !== undefined) {
+            return;
+        }
+
+        this.originalCompletionFrame = requestAnimationFrame(() => {
+            this.originalCompletionFrame = undefined;
+
+            if (this.disposed) {
+                return;
+            }
+
+            const completions = tmodel.pendingGpuRuntimeCompletions;
+            tmodel.pendingGpuRuntimeCompletions = new Set();
+
+            for (const key of completions) {
+                if (this.disposed) {
+                    break;
+                }
+
+                TargetUtil.cleanupVisibleComplete(tmodel, key);
+
+                if (this.disposed) {
+                    break;
+                }
+
+                this.completeOriginalTarget(key);
+                completions.delete(key);
+            }
+
+            // A callback can dispose this runtime before the remaining keys are checked.
+            for (const key of completions) {
+                tmodel.pendingGpuRuntimeCompletions.add(key);
+            }
+
+            if (!this.disposed) {
+                getRunScheduler().scheduleOnlyIfEarlier(1, `gpuChildRuntimeComplete-${tmodel.oid}`);
+            }
+        });
     }
     
     completeOriginalTarget(originalTargetName) {
         const tmodel = this.tmodel;
 
         if (!tmodel.isTargetDone(originalTargetName) ||
-            !tmodel.isTargetTreeComplete(originalTargetName) !== true) {
+            !tmodel.isTargetTreeComplete(originalTargetName)) {
             return false;
         }
 
@@ -1400,7 +1454,10 @@ class ParticleRuntime {
     }
     
     finishMainProgram(index, state) {
-        index = this.tmodel.childRuntimeStates.indexOf(state);
+        // The original index remains valid unless children were removed or reordered.
+        if (this.tmodel.childRuntimeStates[index] !== state) {
+            index = this.tmodel.childRuntimeStates.indexOf(state);
+        }
 
         if (this.disposed || index < 0 || state.cancelled) {
             return;
@@ -1433,8 +1490,7 @@ class ParticleRuntime {
 
         for (const execution of this.activeRenderExecutions) {
             const child = this.tmodel.childHandles[execution.index];
-            const paused = !child.isVisible() || (typeof execution.pauseOn === "function" ? execution.pauseOn.call(child) : execution.pauseOn === true);
-            
+            const paused = child.val("isVisible") === false || (typeof execution.pauseOn === "function" ? execution.pauseOn.call(child) : execution.pauseOn === true);            
             if (paused) {
                 if (execution.segmentStartTime) {
                     execution.pausedAt ??= now;
@@ -1812,6 +1868,11 @@ class ParticleRuntime {
         if (this.imperativeCompletionFrame !== undefined) {
             cancelAnimationFrame(this.imperativeCompletionFrame);
             this.imperativeCompletionFrame = undefined;
+        }
+
+        if (this.originalCompletionFrame !== undefined) {
+            cancelAnimationFrame(this.originalCompletionFrame);
+            this.originalCompletionFrame = undefined;
         }
         
         for (const state of this.tmodel.childRuntimeStates) {

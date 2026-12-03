@@ -17,7 +17,7 @@ class ParticleChild {
 
         this.x = 0;
         this.y = 0;
-        this.absX = 0;
+        this.absX = 0; 
         this.absY = 0;
 
         this.targets = {};

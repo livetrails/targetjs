@@ -14,8 +14,15 @@ class AnimationUtil {
         return {
             frames: [],
             keyMap: {},
+            targetValueEpochs: {},
             totalDuration: 0
         };
+    }
+
+    static isCurrentRecord(record) {
+        const targetValue = record.tmodel.targetValues[record.originalKey];
+        return record.status !== 'detached' && !!targetValue &&
+                targetValue.epoch === record.targetValueEpoch;
     }
     
     static overrideAnimatedKeyWithSnap(tmodel, keys, values) {
@@ -31,6 +38,7 @@ class AnimationUtil {
         const keyMeta1 = new Map();
 
         const keyMap = {};
+        const targetValueEpochs = {};
         
         let needsAnimation = false;
 
@@ -56,6 +64,7 @@ class AnimationUtil {
             keyMeta1.set(cleanKey, { steps: 1, interval: 1 });
 
            (keyMap[cleanKey] = new Set()).add(key);
+            targetValueEpochs[key] = targetValue.epoch;
 
             targetValue.value = value;
             targetValue.steps = 1;
@@ -86,6 +95,7 @@ class AnimationUtil {
         const batch = {
             frames,
             keyMap,
+            targetValueEpochs,
             snap: true,
             totalDuration: 1
         };
@@ -147,9 +157,8 @@ class AnimationUtil {
 
         for (const record of records) {
             const { originalKey } = record;
-            const targetValue = tmodel.targetValues[originalKey];
 
-            if (!targetValue) {
+            if (!AnimationUtil.isCurrentRecord(record)) {
                 continue;
             }
             
@@ -181,6 +190,10 @@ class AnimationUtil {
         }
 
         for (const record of records) {
+            if (!AnimationUtil.isCurrentRecord(record)) {
+                continue;
+            }
+
             const { originalKey } = record;
             tmodel.addToNoDomUpdatingTargets(originalKey);
         }
@@ -205,6 +218,9 @@ class AnimationUtil {
 
         for (const originalKey of originalKeys) {
             const cleanKey = TargetUtil.getTargetName(originalKey);
+            for (const key of batch.keyMap[cleanKey] ?? []) {
+                delete batch.targetValueEpochs?.[key];
+            }
             delete batch.keyMap[cleanKey];
         }
 
@@ -219,10 +235,11 @@ class AnimationUtil {
     static updateTModelFromRecord(record) {
         const { tmodel, originalKey, cleanKey } = record;
 
-        if (!tmodel.hasDom()) {
+        if (!tmodel.hasDom() || !AnimationUtil.isCurrentRecord(record)) {
             return;
         }
 
+        const targetValue = tmodel.targetValues[originalKey];
         const result = AnimationUtil.getValueFromAnim(record);
 
         if (!result) {
@@ -244,8 +261,6 @@ class AnimationUtil {
         getAnimationManager().setAt(tmodel, cleanKey, value);
 
         tmodel.val(originalKey, value);
-
-        const targetValue = tmodel.targetValues[originalKey];
 
         if (targetValue) {
             if (targetValue.valueList?.length) {
@@ -462,7 +477,7 @@ class AnimationUtil {
             for (const originalKey of originalKeys) {
                 const targetValue = tmodel.targetValues[originalKey];
 
-                if (!targetValue) {
+                if (!targetValue || targetValue.epoch !== batch.targetValueEpochs?.[originalKey]) {
                     continue;
                 }
 
@@ -513,6 +528,9 @@ class AnimationUtil {
             frame.keyMeta?.delete(cleanKey);
         }
 
+        for (const key of batch.keyMap[cleanKey] ?? []) {
+            delete batch.targetValueEpochs?.[key];
+        }
         delete batch.keyMap[cleanKey];
 
         batch.frames = batch.frames.filter(frame => {
@@ -556,27 +574,36 @@ class AnimationUtil {
     }
 
     static handleWebAnimationAPI(tmodel, cleanKey, key, targetValue, from, to, valuePointer, step, steps, interval, timeShift, skipStartFrame = false, replaceExistingKey = true) {   
- 
+        // Frame ownership is fixed here, not when the batch is submitted or rebased.
+        const targetValueEpoch = targetValue.epoch;
+
         const batch = (tmodel.waapiBatch ||= {
             frames: [],
             easing: undefined,            
             keyMap: {},
+            targetValueEpochs: {},
             totalDuration: 0
         });
         
         let replacedExistingKey = false;
         
         if (replaceExistingKey) {
-            const replacedKeys = [...(batch.keyMap[cleanKey] ?? [])].filter(oldKey => oldKey !== key);
+            const replacedKeys = [...(batch.keyMap[cleanKey] ?? [])]
+                .filter(oldKey => oldKey !== key)
+                .map(oldKey => [oldKey, batch.targetValueEpochs?.[oldKey]]);
 
             replacedExistingKey = AnimationUtil.removeCleanKeyFromBatch(batch, cleanKey);
 
-            for (const oldKey of replacedKeys) {
+            for (const [oldKey, oldEpoch] of replacedKeys) {
                 const oldTarget = tmodel.targetValues[oldKey];
+
+                if (!oldTarget || oldTarget.epoch !== oldEpoch) {
+                    continue;
+                }
 
                 tmodel.removeFromAnimatingMap(oldKey);
 
-                if (!oldTarget || !tmodel.isTargetUpdating(oldKey)) {
+                if (!tmodel.isTargetUpdating(oldKey)) {
                     continue;
                 }
 
@@ -592,6 +619,11 @@ class AnimationUtil {
             if (replacedExistingKey) {
                 timeShift = 0;
             }
+        }
+
+        // A conflict callback may replace this execution while its frames are being built.
+        if (tmodel.targetValues[key] !== targetValue || targetValue.epoch !== targetValueEpoch) {
+            return 0;
         }
         
         const isTransform = TargetData.isTransformKey(cleanKey);
@@ -718,6 +750,7 @@ class AnimationUtil {
         batch.totalDuration = Math.max(0, batch.totalDuration, timeShift + keyDuration);
 
         (batch.keyMap[cleanKey] ||= new Set()).add(key);
+        (batch.targetValueEpochs ||= {})[key] = targetValueEpoch;
 
         tmodel.removeFromUpdatingTargets(key);
         tmodel.addToAnimatingMap(key);

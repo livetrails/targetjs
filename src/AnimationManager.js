@@ -125,11 +125,12 @@ class AnimationManager {
                 frames: this.collectFramesForKey(batch, cleanKey),
                 status: 'playing',
                 needsFireOnStep: true,
-                hooks
+                hooks,
+                targetValueEpoch: batch.targetValueEpochs?.[originalKey]
             };    
                 
             const targetValue = tmodel.targetValues[originalKey];
-            if (targetValue) {   
+            if (AnimationUtil.isCurrentRecord(rec)) {
                 tmodel.addToAnimatingMap(originalKey);
                 targetValue.status = !targetValue.snapAnimation ? 'updating' : 'done';
             }
@@ -193,6 +194,14 @@ class AnimationManager {
             tmodel.removeFromAnimatingMap(originalKey);            
             this.recordMap.delete(recId);
 
+            // Retire the old native record without completing its replacement target.
+            if (!AnimationUtil.isCurrentRecord(rec)) {
+                if (!tmodel.hasAnimatingTargets()) {
+                    tmodel.lastBatch = undefined;
+                }
+                continue;
+            }
+
             this.completeRecord(tmodel, rec, cleanKey, originalKey);
             TModelUtil.commitAnimatedStyles(tmodel, new Set([originalKey]));
 
@@ -235,8 +244,9 @@ class AnimationManager {
                 }
 
                 const { tmodel, originalKey } = record;
+                const isCurrent = AnimationUtil.isCurrentRecord(record);
 
-                if (record.status !== 'finished' && ScheduleUtil.shouldPauseTarget(tmodel, originalKey)) {
+                if (isCurrent && record.status !== 'finished' && ScheduleUtil.shouldPauseTarget(tmodel, originalKey)) {
                     let keys = pauseMap.get(tmodel);
 
                     if (!keys) {
@@ -258,7 +268,7 @@ class AnimationManager {
                     animsToFinalize.add(record.anim);
                 }
 
-                if (progress > 0 && record.status !== 'finished') {
+                if (isCurrent && progress > 0 && record.status !== 'finished') {
                     const result = AnimationUtil.updateTModelFromRecord(record);
 
                     if (result?.status === 'finished') {
@@ -302,6 +312,10 @@ class AnimationManager {
     }
     
     completeRecord(tmodel, record, cleanKey, originalKey) {
+        if (!AnimationUtil.isCurrentRecord(record)) {
+            return;
+        }
+
         if (tmodel.finalRawFrame) {
             const frames = record.frames;
             const lastFrame = frames && frames[frames.length - 1];
@@ -679,7 +693,7 @@ class AnimationManager {
     finishCanceledTarget(tmodel, key) {
         const record = this.recordMap.get(this.getRecordId(tmodel, key));
 
-        if (!record) {
+        if (!record || !AnimationUtil.isCurrentRecord(record)) {
             return;
         }
 
@@ -785,7 +799,8 @@ class AnimationManager {
                 const recId = this.getRecordId(tmodel, oldOriginal);
                 const oldRec = this.recordMap.get(recId);
 
-                if (!oldRec) {
+                if (!oldRec || oldRec.status === 'done' || oldRec.status === 'complete' ||
+                    !AnimationUtil.isCurrentRecord(oldRec)) {
                     continue;
                 }
 
@@ -818,10 +833,14 @@ class AnimationManager {
     mergeBatches(lastBatch, newBatch) {
         const newCleanKeys = new Set(Object.keys(newBatch.keyMap));
         const oldKeyMap = {};
+        const oldTargetValueEpochs = {};
 
         for (const [key, originalKeys] of Object.entries(lastBatch.keyMap)) {
             if (!newCleanKeys.has(key)) {
                 oldKeyMap[key] = originalKeys;
+                for (const originalKey of originalKeys) {
+                    oldTargetValueEpochs[originalKey] = lastBatch.targetValueEpochs?.[originalKey];
+                }
             }
         }
 
@@ -877,6 +896,7 @@ class AnimationManager {
 
         newBatch.frames = merged;
         newBatch.keyMap = { ...oldKeyMap, ...newBatch.keyMap };
+        newBatch.targetValueEpochs = { ...oldTargetValueEpochs, ...newBatch.targetValueEpochs };
         newBatch.totalDuration = merged.reduce((duration, frame) => Math.max(duration, frame.keyTime), 0);
     }
 

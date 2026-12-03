@@ -31,7 +31,8 @@ class TargetUtil {
             isImperative: false,
             originalTargetName: undefined,
             easing: undefined,
-            creationTime: TUtil.now()
+            creationTime: TUtil.now(),
+            epoch: 0
         };
     }
 
@@ -604,8 +605,6 @@ class TargetUtil {
             return false;
         }
 
-        const waitingForDom = !tmodel.isLightweightChild && getManager().shouldHaveDom(tmodel) && !tmodel.hasDom();
-
         const state = tmodel.state();
 
         const pendingStyles = !tmodel.isLightweightChild && TargetUtil.hasPendingStyles(tmodel);
@@ -613,7 +612,7 @@ class TargetUtil {
 
         if (completionScope === "visible") {
 
-            return !waitingForDom
+            return TargetUtil.hasCompletedDom(tmodel)
                     && !(state.updatingTargetList?.length)
                     && !(state.activeTargetList?.length)
                     && !tmodel.hasAnimatingTargets()
@@ -628,7 +627,7 @@ class TargetUtil {
                     && !needsReattach;
         }
 
-        return !waitingForDom
+        return TargetUtil.hasCompletedDom(tmodel)
                 && !(state.updatingTargetList?.length)
                 && !(state.activeTargetList?.length)
                 && !tmodel.hasAnimatingTargets()
@@ -820,7 +819,7 @@ class TargetUtil {
                 return "needs Reattach";
             }
 
-            if (!tmodel.hasDom() && (getManager().shouldHaveDom(tmodel) || (tmodel.canHaveDom() && !tmodel.hadDom))) {
+            if (!TargetUtil.hasCompletedDom(tmodel)) {
                 return "no dom";
             }
             
@@ -853,7 +852,12 @@ class TargetUtil {
 
         return true;
     }
-
+    
+    static hasCompletedDom(tmodel) {
+        return tmodel.isLightweightChild || tmodel.hasDom() || 
+                (!getManager().shouldHaveDom(tmodel) && (!tmodel.canHaveDom() || tmodel.hadDom));
+    }
+    
     static areTargetChildrenComplete(children, completionScope = 'all') {
         if (!children) {
             return true;
