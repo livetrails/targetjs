@@ -464,7 +464,7 @@ class ParticleRuntime {
         const tmodel = this.tmodel;
 
         if (!tmodel.isTargetDone(originalTargetName) ||
-            !tmodel.isTargetTreeComplete(originalTargetName)) {
+            !tmodel.isTargetTreeComplete(originalTargetName) !== true) {
             return false;
         }
 
@@ -660,6 +660,9 @@ class ParticleRuntime {
         }
 
         const targetName = ParticleUtil.getTargetName(runtimeTarget.targetName);
+        if (sequenceId === "main" && state.overriddenMainTargets?.[targetName]) {
+            return false;
+        }        
         const automaticLoop = sequenceId.startsWith("loop:");
 
         if (automaticLoop &&
@@ -667,7 +670,7 @@ class ParticleRuntime {
             this.blockLoop(index, targetIndex);
             return false;
         }
-
+        
         // Any newly activated target replaces the previous property owner.
         this.cancelPropertyExecutions(index, targetName, sequenceId, targetIndex);
 
@@ -1406,6 +1409,8 @@ class ParticleRuntime {
         state.started = false;
         state.mainFinished = true;
 
+        delete state.overriddenMainTargets;
+
         this.completeIfReady(index);
     }
 
@@ -1428,8 +1433,8 @@ class ParticleRuntime {
 
         for (const execution of this.activeRenderExecutions) {
             const child = this.tmodel.childHandles[execution.index];
-            const paused = typeof execution.pauseOn === "function" ? execution.pauseOn.call(child) : execution.pauseOn === true;
-
+            const paused = !child.isVisible() || (typeof execution.pauseOn === "function" ? execution.pauseOn.call(child) : execution.pauseOn === true);
+            
             if (paused) {
                 if (execution.segmentStartTime) {
                     execution.pausedAt ??= now;
@@ -1622,6 +1627,12 @@ class ParticleRuntime {
                 pauseOn
             }
         };
+        
+        const state = this.tmodel.childRuntimeStates[index];
+
+        if (state && !state.mainFinished) {
+            (state.overriddenMainTargets ??= {}) [ParticleUtil.getTargetName(key)] = true;
+        }
 
         const sequenceId = `imperative:${index}:${imperativeKey}:${++this.imperativeSequenceCount}`;
         const promise = this.runTarget(index, runtimeTarget, 0, sequenceId, targetValue);
