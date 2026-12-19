@@ -189,20 +189,7 @@ class RunScheduler {
 
                 tApp.targetManager.applyTargetValues(tRoot());
 
-                const afterTargets = TUtil.now();
-
                 await getLocationManager().calculateAll();
-
-                const end = TUtil.now();
-
-                if (end - start > 100) {
-                    console.log('Slow phase 0', {
-                        targetsMs: +(afterTargets - start).toFixed(1),
-                        locationMs: +(end - afterTargets).toFixed(1),
-                        totalMs: +(end - start).toFixed(1),
-                        events: getEvents().eventQueue.length
-                    });
-                }
 
                 this.phase = 1;
             }
