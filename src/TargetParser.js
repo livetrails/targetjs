@@ -147,7 +147,7 @@ class TargetParser {
             return typeof target.value === 'function'
                 ? target.value.call(tmodel, ...instanceArgs, getEvents().getCurrentOriginalEvent(), cycle, lastValue)
                 : TUtil.isDefined(target.value) ? target.value : target;
-        } else if (tmodel.val(`___${key}`)) {
+        } else if (TUtil.isDefined(tmodel.val(`___${key}`))) {
             return typeof target.value === 'function'
                 ? target.value.call(tmodel, ...instanceArgs, tmodel.val(`___${key}`), cycle, lastValue)
                 : TUtil.isDefined(target.value) ? target.value : target;
@@ -170,6 +170,32 @@ class TargetParser {
         }
         
         return true;
+    }
+
+    // A GPU instance is a logical group when it contains a named child or a
+    // children/addChildren target. Other object-valued data remains a target.
+    static hasNestedChildren(definition) {
+        if (!TargetParser.isPlainObject(definition)) {
+            return false;
+        }
+        return Object.entries(definition).some(([key, value]) =>
+            (TargetUtil.getTargetName(key) === 'children' || TargetUtil.getTargetName(key) === 'addChildren') ||
+            (TargetParser.isPlainObject(value) && TargetParser.isChildObjectTarget(key, value))
+        );
+    }
+
+    static getNestedChildren(definition) {
+        return Object.entries(definition).filter(([key, value]) =>
+            (TargetUtil.getTargetName(key) === 'children' || TargetUtil.getTargetName(key) === 'addChildren') ||
+            (TargetParser.isPlainObject(value) && TargetParser.isChildObjectTarget(key, value))
+        );
+    }
+
+    static hasChildValues(key, value) {
+        const values = Array.isArray(value) ? value : [value];
+        return values.length > 0 && values.every(item =>
+            TargetParser.classifyEntry(key, item) === 'children' || TargetParser.hasNestedChildren(item)
+        );
     }
 
     static isListTarget(value) {

@@ -34,6 +34,13 @@ class TModelManager {
         this.visibleOidMap = {};
         this.preservedDomMap = {};
         this.targetMethodMap = {};
+        // Opt-in, bounded event history for the documentation execution overlay.
+        // Unlike targetMethodMap, this is not cleared by each analysis pass.
+        this.trackTargetExecution = false;
+        this.targetExecutionRoot = null;
+        this.targetExecutionEvents = new Map();
+        this.observedExecutionWrites = null;
+        this.onTargetExecutionPending = null;
         this.noDomMap = {};
         this.domPolicyMap = new Map();
         this.deletedTModelRoots = new Set();
@@ -56,9 +63,71 @@ class TModelManager {
         this.noDomMap = {};
     }
     
+    drainTargetExecutionEvents() {
+        const result = [...this.targetExecutionEvents.values()];
+        this.targetExecutionEvents.clear();
+        return result;
+    }
+
+    recordTargetExecution(model, targetName, methodNames, particleSource) {
+        // All instances of a compiled declaration share one source object.
+        // Its live count can change without replacing the queued event.
+        if (!this.trackTargetExecution || (particleSource && this.targetExecutionEvents.has(particleSource))) {
+            return;
+        }
+
+        // The viewer polls writes it has already seen. A new setTarget call
+        // increments the epoch, even if it reuses the same target value object.
+        if (!particleSource && this.observedExecutionWrites &&
+                (methodNames === 'value' || (methodNames?.length === 1 && methodNames[0] === 'value'))) {
+            const write = model.targetValues?.[targetName];
+            if (write?.isImperative && write.epoch !== undefined &&
+                    this.observedExecutionWrites.get(write) === write.epoch) {
+                return;
+            }
+        }
+        if (!this.isTrackedExampleModel(model)) { return; }
+        const id = particleSource ?? `${model.oid}\0${targetName}`;
+        const wasEmpty = this.targetExecutionEvents.size === 0;
+        const old = this.targetExecutionEvents.get(id);
+        const names = Array.isArray(methodNames) ? methodNames : [methodNames];
+        const event = old?.model === model ? old : { model, targetName, methodNames: [] };
+        for (const name of names) {
+            if (!event.methodNames.includes(name)) { event.methodNames.push(name); }
+        }
+        if (old) { this.targetExecutionEvents.delete(id); }
+        if (particleSource) { event.particleSource = particleSource; }
+        this.targetExecutionEvents.set(id, event);
+        if (this.targetExecutionEvents.size > 256) {
+            this.targetExecutionEvents.delete(this.targetExecutionEvents.keys().next().value);
+        }
+        // Notify once per batch, even when the triggering target requests no further runs.
+        if (wasEmpty && this.targetExecutionRoot) {
+            this.onTargetExecutionPending?.();
+        }
+    }
+
+    isTrackedExampleModel(model) {
+        const root = this.targetExecutionRoot;
+        if (!root) {
+            return true;
+        }
+        for (let node = model; node; node = node.getRealParent?.() ?? node.parent) {
+            if (node === root) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     clearAll() {
         this.visibleOidMap = {};
         this.preservedDomMap = {};
+        this.targetExecutionEvents.clear();
+        this.observedExecutionWrites = null;
+        this.targetExecutionRoot = null;
+        this.onTargetExecutionPending = null;
+        this.trackTargetExecution = false;
         this.clearFrameLists();
         this.deleteDoms();   
         this.domPolicyMap.clear();  

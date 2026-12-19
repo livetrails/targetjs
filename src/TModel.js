@@ -19,6 +19,7 @@ import { HtmlToCanvas } from "./HtmlToCanvas.js";
  * These objects typically have a DOM but can also operate without one.
  */
 class TModel extends BaseModel {
+    static visibilityEpoch = 1;
     constructor(type, targets, oid, options = {}) {
         super(type, targets, oid, options);
         
@@ -135,9 +136,9 @@ class TModel extends BaseModel {
         }
 
         TargetUtil.resetBeforeDeletion(child);
-        
         getManager().markTModelDeleted(child);
 
+        TModel.visibilityEpoch++;
         this.deletedChildren.push(child);   
         this.removeFromUpdatingChildren(child);
         this.removeFromActiveChildren(child);
@@ -187,6 +188,7 @@ class TModel extends BaseModel {
             App.tmodelIdMap[child.oid] = child;
             this.addedChildren.push({ index, child });
             child.parent = this;
+            TModel.visibilityEpoch++;
             child.markLayoutDirty('addChild');
 
             if (child.updatingTargetList.length > 0) {
@@ -330,6 +332,7 @@ class TModel extends BaseModel {
             manager.resetTModelDom(child);
         }
 
+        TModel.visibilityEpoch++;
         this.allChildrenList = [];
         this.allChildrenMap = {};
 
@@ -554,10 +557,11 @@ class TModel extends BaseModel {
     
     delVal(key) {
         this.markLayoutDirty(`del-${key}`);
-        
+        if (key === 'isVisible' || key === 'viewportIsVisible') { TModel.visibilityEpoch++; }
         if (key.startsWith('_')) {
             delete this[key.slice(1)];
         } else {
+            this._state.callbackTargets?.delete(key);
             delete this.actualValues[key];
         }
     }
@@ -571,7 +575,17 @@ class TModel extends BaseModel {
         if (arguments.length === 2) {
             lastActual[key] = actual[key];
             if (value !== actual[key]) {
+                // Remember which target supplied a callback so a fresh page can
+                // rebuild it from its own code. Ordinary values need no map.
+                if (TargetUtil.currentTModel === this && typeof TargetUtil.currentTargetName === 'string' &&
+                    (typeof value === 'function' || (Array.isArray(value) && value.some(item => typeof item === 'function')))) {
+                    const producers = this._state.callbackTargets ??= new Map();
+                    producers.set(key, TargetUtil.currentTargetName);
+                } else if (this._state.callbackTargets) {
+                    this._state.callbackTargets.delete(key);
+                }
                 actual[key] = value;
+                if (key === 'isVisible' || key === 'viewportIsVisible') { TModel.visibilityEpoch++; }
                 this.markLayoutDirty(`val-${key}`);
             }
             return this;
@@ -653,23 +667,24 @@ class TModel extends BaseModel {
     }
     
     getVisibilityState() {
-        const parentState = this.getRealParent()?.getVisibilityState() ?? 0;
-
-        if (parentState === -1) {
-            return -1;
-        }
-
+        const parent = this.getRealParent();
         const explicit = this.val('isVisible');
+        const viewport = this.val('viewportIsVisible');
+        const epoch = TModel.visibilityEpoch;
+        const cached = this.inheritedVisibilityCache;
 
-        if (explicit === false) {
-            return -1;
+        if (cached?.epoch === epoch && cached.parent === parent &&
+                cached.explicit === explicit && cached.viewport === viewport) {
+            return cached.state;
         }
 
-        if (explicit === true || parentState === 1) {
-            return 1;
-        }
+        const parentState = parent?.getVisibilityState() ?? 0;
+        const state = parentState === -1 || explicit === false ? -1 :
+            parentState === 1 || explicit === true ? 1 :
+            viewport === false ? -1 : 0;
 
-        return this.val('viewportIsVisible') === false ? -1 : 0;
+        this.inheritedVisibilityCache = { epoch, parent, explicit, viewport, state };
+        return state;
     }
 
     isVisible() {
@@ -831,7 +846,8 @@ class TModel extends BaseModel {
         }
 
     isTextOnly() {
-        return TUtil.isDefined(this.val('textOnly')) ? this.val('textOnly') : typeof this.getHtml() === 'string' &&  this.getHtml().trim().startsWith('<') ? false : true;
+        return TUtil.isDefined(this.val('textOnly')) ? this.val('textOnly') :
+            typeof this.getHtml() === 'string' && this.getHtml().trim().startsWith('<') ? false : true;
     }
     
     getHtml() {
@@ -881,7 +897,8 @@ class TModel extends BaseModel {
     }
     
     requiresDomRelocation() {
-        return TUtil.isDefined(this.val('requiresDomRelocation')) ? this.val('requiresDomRelocation') : !TUtil.isDefined(this.tfMap.x) && !TUtil.isDefined(this.tfMap.y);
+        return TUtil.isDefined(this.val('requiresDomRelocation')) ? this.val('requiresDomRelocation') :
+            !TUtil.isDefined(this.tfMap.x) && !TUtil.isDefined(this.tfMap.y);
     }
     
     getBaseElement() {

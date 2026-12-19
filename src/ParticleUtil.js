@@ -3,7 +3,13 @@ import { TargetUtil } from "./TargetUtil.js";
 import { TUtil } from "./TUtil.js";
 
 class ParticleUtil {
-    static gpuRenderTargets = new Set(["x", "y", "width", "height", "borderRadius", "backgroundColor", "rotate", "opacity", "scale", "image"]);
+
+    static gpuRenderTargets = new Set([
+        "x", "y", "z", "translateX", "translateY", "translateZ",
+        "width", "height", "borderRadius", "backgroundColor",
+        "rotate", "rotateX", "rotateY", "rotateZ",
+        "opacity", "scale", "image"
+    ]);
     
     static gpuRenderAliases = {
         background: "backgroundColor"
@@ -90,22 +96,34 @@ class ParticleUtil {
         return resolved;
     }
 
-    static getInitialValue(value) {
-        if (TargetParser.isValueStepsCycleArray(value)) {
-            return value[0];
+    static getInitialValue(target) {
+        if (TargetParser.isValueStepsCycleArray(target)) {
+            return target[0];
         }
 
-        if (!TargetParser.isTargetSpecObject(value)) {
+        if (!TargetParser.isTargetSpecObject(target)) {
+            return target;
+        }
+
+        if (TUtil.isDefined(target.initialValue)) {
+            return ParticleUtil.getInitialValue(target.initialValue);
+        }
+
+        const value = target.value;
+
+        if (TargetParser.isListTarget(value)) {
+            return value.list[0];
+        }
+
+        if (!Array.isArray(value) || target.valueOnly === true) {
             return value;
         }
 
-        if (Array.isArray(value.value)) {
-            return value.value[0];
-        }
+        const hasAnimation = ['steps', 'interval', 'easing', 'cycles'].some(key => TUtil.isDefined(target[key]));
 
-        return value.value;
+        return TargetParser.isValueStepsCycleArray(value) || (hasAnimation && TargetParser.isPrimitiveArray(value)) ? value[0] : value;
     }
-    
+
     static setInitialValue(child, key, value) {
         if (!child || !TUtil.isDefined(value)) {
             return;
@@ -117,10 +135,16 @@ class ParticleUtil {
     static requiresRuntime(key, target) {
         const mode = ParticleUtil.getTargetMode(key);
 
-        if (!ParticleUtil.isGpuTarget(key) || TargetParser.isIntervalTarget(target)) {
+
+        if (TargetParser.isIntervalTarget(target)) {
             return true;
         }
 
+        if (!ParticleUtil.isGpuTarget(key)) {
+            return mode !== "immediate" || ParticleUtil.isFunctionBasedTarget(target) ||
+                TargetParser.isTargetSpecObject(target) || TargetParser.isValueStepsCycleArray(target);
+        }
+        
         if (mode !== "immediate") {
             return true;
         }

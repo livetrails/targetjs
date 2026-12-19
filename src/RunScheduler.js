@@ -32,7 +32,10 @@ class RunScheduler {
         this.phase = 0;
         this.runningStep = -1;
         this.sliceQueued = false;
+        this.slicePending = false;
         this.eventSettlePending = false;
+        this.styleFrame = undefined;
+        this.swipeQueued = false;
     }
 
     async resetRuns() {
@@ -55,6 +58,7 @@ class RunScheduler {
         this.phase = 0;
         this.runningStep = -1;
         this.sliceQueued = false;
+        this.slicePending = false;
         this.eventSettlePending = false;
     }
 
@@ -84,8 +88,36 @@ class RunScheduler {
         }
 
         const effectiveDelay = (tApp.throttle === 0) ? (delay ?? 0) : tApp.throttle;
+        // A touch move can arrive just before paint, while the previous pass
+        // is waiting to commit its styles. Drain that pass first, then sample
+        // the coalesced move through the usual priority event path.
+        if (effectiveDelay === 0 && !this.slicePending &&
+                (!this.runningFlag || this.styleFrame !== undefined)) {
+            const events = getEvents();
+            if (events?.touchCount === 1 && events.currentHandlers?.swipe &&
+                    events.eventQueue.at(-1)?.eventType === 'move') {
+                if (!this.swipeQueued) {
+                    this.swipeQueued = true;
+                    queueMicrotask(() => this.runSwipe(runId));
+                }
+                return;
+            }
+        }
         const insertTime = TUtil.now();
         this.delayRun(effectiveDelay, runId, insertTime);
+    }
+
+    runSwipe(runId) {
+        try {
+            if (this.resetting || !tApp.isRunning()) { return; }
+            if (this.styleFrame !== undefined) {
+                cancelAnimationFrame(this.styleFrame);
+                this.commitStyles();
+            }
+        } finally {
+            this.swipeQueued = false;
+        }
+        void this.run(0, runId).finally(() => this.executeNextRun());
     }
 
     async run(delay, runId) {
@@ -100,7 +132,21 @@ class RunScheduler {
             return;
         }
 
-        this.rerunId = '';
+        // A yielded cycle must resume from its slice, not from an unrelated
+        // interval/target wake-up. Defer those wake-ups until this cycle ends.
+        if (this.slicePending && this.phase !== 0 && !runId.startsWith('slice-')) {
+            this.rerunId ||= `rerun ${runId}`;
+            return;
+        }
+        if (this.slicePending) {
+            this.slicePending = false;
+        }
+
+        // Do not discard requests made while a cycle was suspended. A slice
+        // continues the same cycle and needs to preserve its deferred rerun.
+        if (this.phase === 0) {
+            this.rerunId = '';
+        }
         this.runId = runId;
         this.runningFlag = true;
         this.runStartTime = TUtil.now();
@@ -108,7 +154,7 @@ class RunScheduler {
         let handedOff = false;
         
         if (tApp.debugLevel === 1) {
-            TUtil.log(true)(`Request from: ${runId} delay: ${delay} runningStep:${this.runningStep} dom:${this.domProcessing} runs:${this.nextRuns.length} D:${this.delayProcess?.delay} events:${getEvents().eventQueue.length}`);
+            TUtil.log(true)(`Request from: ${runId} delay: ${delay} now:${TUtil.now()} runningStep:${this.runningStep} phase:${this.phase} dom:${this.domProcessing} runs:${this.nextRuns.length} D:${this.delayProcess?.delay} events:${getEvents().eventQueue.length}`);
         } 
 
         try {
@@ -142,7 +188,22 @@ class RunScheduler {
                 }
 
                 tApp.targetManager.applyTargetValues(tRoot());
+
+                const afterTargets = TUtil.now();
+
                 await getLocationManager().calculateAll();
+
+                const end = TUtil.now();
+
+                if (end - start > 100) {
+                    console.log('Slow phase 0', {
+                        targetsMs: +(afterTargets - start).toFixed(1),
+                        locationMs: +(end - afterTargets).toFixed(1),
+                        totalMs: +(end - start).toFixed(1),
+                        events: getEvents().eventQueue.length
+                    });
+                }
+
                 this.phase = 1;
             }
 
@@ -209,21 +270,34 @@ class RunScheduler {
     }
 
     requestNextSlice(runId) {
+        this.slicePending = true;
         this.runningFlag = false;
-        
+
         if (this.sliceQueued) {
             return;
         }
-        
+
         this.sliceQueued = true;
         requestAnimationFrame(() => {
             this.sliceQueued = false;
-            this.schedule(0, `slice-${runId}`);
+            if (!this.slicePending || this.resetting) {
+                return;
+            }
+
+            // A continuation belongs to the suspended cycle. Do not enqueue
+            // it as a regular wake-up: executeNextRun() coalesces overdue
+            // entries and can discard a queued slice in the process.
+            // Ordinary wake-ups are still handled by executeNextRun() after
+            // the continuation returns.
+            void this.run(0, `slice-${runId}`).finally(() => {
+                this.executeNextRun();
+            });
         });
     }
     
     needsRerun() {
         this.phase = 0;
+        this.slicePending = false;
         this.runningFlag = false;
         
         const eventSettlePending = this.eventSettlePending;
@@ -250,7 +324,8 @@ class RunScheduler {
                     hasNoDomVisibilityWork) {
 
                 if (manager.lists.updatingTModels.length > 0) {
-                    this.schedule(1, `getManager-needsRerun-updatingTModels`);
+                    this.scheduleOnlyIfEarlier(1, `getManager-needsRerun-updatingTModels`);
+                    this.executeNextRun();
                     return;
                 } else if (manager.lists.activeTModels.length > 0) {
                     const activeTModel = manager.lists.activeTModels.find(tmodel => {
@@ -265,15 +340,16 @@ class RunScheduler {
                         const delay = !this.activeStartTime || TUtil.now() - this.activeStartTime > 15 ? 1 : 15;
                         this.activeStartTime = TUtil.now();
 
-                        this.schedule(delay, `getManager-needsRerun-${activeTModel.oid}-${activeTModel.activeTargetList}`);
+                        this.scheduleOnlyIfEarlier(delay, `getManager-needsRerun-${activeTModel.oid}-${activeTModel.activeTargetList}`);
+                        this.executeNextRun();
                         return;
                     }
                 }
                 
                 if (hasImmediateWork) {
-                    this.schedule(1, 'needsRerun-dom-work');
+                    this.scheduleOnlyIfEarlier(1, 'needsRerun-dom-work');
                 }if (hasNoDomVisibilityWork) {
-                    this.schedule(15, "needsRerun-noDomVisibility");
+                    this.scheduleOnlyIfEarlier(15, "needsRerun-noDomVisibility");
                 }
             } 
         }
@@ -310,14 +386,23 @@ class RunScheduler {
     domFixStyles() {
         this.domProcessing = 2;
 
-        requestAnimationFrame(() => {
-            try {
-                getManager().fixStyles();
-            } finally {
-                this.domProcessing = 0;
-                this.needsRerun();
-            }
-        });
+        const events = getEvents();
+        if (!tApp.throttle && events?.currentHandlers?.swipe && events.isSwipeEvent?.()) {
+            // Finish after phase 3 has returned, before the browser paints.
+            queueMicrotask(() => this.commitStyles());
+        } else {
+            this.styleFrame = requestAnimationFrame(() => this.commitStyles());
+        }
+    }
+
+    commitStyles() {
+        this.styleFrame = undefined;
+        try {
+            getManager().fixStyles();
+        } finally {
+            this.domProcessing = 0;
+            this.needsRerun();
+        }
     }
     
     clearDelayProcess() {

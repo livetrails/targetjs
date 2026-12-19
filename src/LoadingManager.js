@@ -399,6 +399,7 @@ class LoadingManager {
             const newStatus = this.calculateTargetStatus(tmodel, targetName);
             tmodel.setTargetStatus(targetName, newStatus);  
             tmodel.setLastUpdate(targetName);
+
             TargetUtil.shouldActivateNextTarget(tmodel, targetName);
         });
 
@@ -560,11 +561,23 @@ class LoadingManager {
         };
     }
     
-    createRuntimeSnapshot() {
-        return {
-            cacheMap: StateUtil.encodeValue(this.cacheMap),
+    // A scope contains the current models (including GPU handles) and their OIDs.
+    // Only a whole-page snapshot owns the shared cache and pending requests.
+    createRuntimeSnapshot(scope) {
+        if (scope) {
+            for (const requests of [this.fetchingAPIMap, this.fetchingImageMap]) {
+                for (const status of Object.values(requests)) {
+                    if (status.targets.some(target => scope.members.has(target.tmodel))) {
+                        throw new Error("Wait for this example's pending requests to finish before saving.");
+                    }
+                }
+            }
+        }
 
-            entries: Object.values(this.tmodelKeyMap).map(entry => ({
+        const entries = [];
+        for (const entry of Object.values(this.tmodelKeyMap)) {
+            if (scope && !scope.ids.has(entry.oid)) { continue; }
+            entries.push({
                 pageKey: entry.pageKey,
                 oid: entry.oid,
                 targetName: entry.targetName,
@@ -574,15 +587,51 @@ class LoadingManager {
                 errorCount: entry.errorCount,
                 activeIndex: entry.activeIndex,
                 accessIndex: entry.accessIndex
-            })),
+            });
+        }
+        if (scope) { return { entries, pendingRequests: [] }; }
 
+        return {
+            cacheMap: StateUtil.encodeValue(this.cacheMap),
+            entries,
             pendingRequests: [
                 ...this.getPendingRequestSnapshots(this.fetchingAPIMap),
                 ...this.getPendingRequestSnapshots(this.fetchingImageMap)
             ]
         };
     }
-    
+
+    // Check saved IDs before the live tree is detached. The snapshot can include
+    // children that were removed after saving and will be recreated on restore.
+    validateScopedSnapshot(snapshot, savedIds) {
+        if (!Array.isArray(snapshot?.entries) || snapshot.entries.some(entry => !savedIds.has(entry?.oid))) {
+            throw new Error("The loading snapshot does not belong to this model.");
+        }
+        if (snapshot.pendingRequests?.length) {
+            throw new Error("A scoped restore cannot replay pending requests.");
+        }
+    }
+
+    detachScope({ members, ids }) {
+        // An example may start new requests after saving. Remove its subscriptions
+        // without invalidating any other example's requests or the global epoch.
+        for (const requests of [this.fetchingAPIMap, this.fetchingImageMap]) {
+            for (const [id, status] of Object.entries(requests)) {
+                if (!status.targets.some(target => members.has(target.tmodel))) { continue; }
+                status.targets = status.targets.filter(target => !members.has(target.tmodel));
+                if (!status.targets.length) {
+                    // Late success and error callbacks must leave the live cache alone.
+                    status.epoch = -1;
+                    delete requests[id];
+                }
+            }
+        }
+        for (const [key, entry] of Object.entries(this.tmodelKeyMap)) {
+            if (ids.has(entry.oid)) { delete this.tmodelKeyMap[key]; }
+        }
+        for (const model of members) { this.targetPageKeyMap.delete(model); }
+    }
+
     restorePendingRequest(savedRequest, tmodelIdMap) {
         const request = StateUtil.decodeValue(savedRequest.request, tmodelIdMap);
         const targets = [];
@@ -652,12 +701,13 @@ class LoadingManager {
         }
     }
 
-    restoreRuntimeSnapshot(snapshot, tmodelIdMap) {
-        this.clear();
-
-        this.cacheMap = StateUtil.decodeValue(snapshot?.cacheMap || {}, tmodelIdMap);
-        this.tmodelKeyMap = {};
-        this.targetPageKeyMap = new WeakMap();
+    restoreRuntimeSnapshot(snapshot, tmodelIdMap, { scoped = false } = {}) {
+        if (!scoped) {
+            this.clear();
+            this.cacheMap = StateUtil.decodeValue(snapshot?.cacheMap || {}, tmodelIdMap);
+            this.tmodelKeyMap = {};
+            this.targetPageKeyMap = new WeakMap();
+        }
 
         for (const savedEntry of snapshot?.entries || []) {
             const tmodel = tmodelIdMap[savedEntry.oid];
@@ -684,6 +734,7 @@ class LoadingManager {
             };
         }
 
+        if (scoped) { return; }
         for (const pendingRequest of snapshot?.pendingRequests || []) {
             this.restorePendingRequest(pendingRequest, tmodelIdMap);
         }

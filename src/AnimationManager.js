@@ -11,6 +11,7 @@ class AnimationManager {
     constructor() {
         this.waapiPoller = { rafId: 0, alive: true };
         this.recordMap = new Map();
+        this.transformEffects = new WeakMap();
         this.isShuttingDown = false;        
         this.toid = 'blank';
     } 
@@ -68,30 +69,14 @@ class AnimationManager {
             this.backfillKeyAcrossFramesUsingMorph(tmodel, originalKey, batch.frames);
         }
         
-        let transformAnimation = false;
         const baseTfMap = {};
 
         for (const key of Object.keys(tmodel.tfMap)) {
             baseTfMap[key] = tmodel.val(key);
         }
 
-        const keyframes = batch.frames.map(frame => {
-            const out = { ...frame.styleMap };
-            out.offset = frame.keyTime / totalDuration;
+        const compactKeyframes = this.buildKeyframes(tmodel, batch, baseTfMap);
 
-            if (Object.keys(frame.tfMap).length) {
-                const tfMap = { ...baseTfMap, ...frame.tfMap };
-                out.transform = TModelUtil.getTransformString(tmodel, tfMap);
-                transformAnimation = true;
-            }
-
-            AnimationUtil.addUnitsToFrame(out);
-
-            return out;
-        });
-        
-        const compactKeyframes = this.filterRedundantKeyframes(keyframes);
-        
         const timing = {
             duration: totalDuration,
             fill: "none",
@@ -102,12 +87,16 @@ class AnimationManager {
         batch.startTime = TUtil.now();
         
         tmodel.lastBatch = batch;
-        tmodel.lastBatch.transformAnimation = transformAnimation;
+        batch.transformAnimation = compactKeyframes.some(frame => frame.transform !== undefined);
         
         tmodel.finalKeyframe = compactKeyframes[compactKeyframes.length - 1];
         tmodel.finalRawFrame =  batch.frames[ batch.frames.length - 1];
         
-        let anim = el.animate(compactKeyframes, timing);
+        const anim = el.animate(compactKeyframes, timing);
+        if (batch.transformAnimation && typeof anim.effect?.setKeyframes === 'function') {
+            // Keep native effects out of serializable model and batch state.
+            this.transformEffects.set(batch, { effect: anim.effect, baseTfMap });
+        }
            
         for (const originalKey of originalKeys) {
             const cleanKey = TargetUtil.getTargetName(originalKey);
@@ -245,6 +234,13 @@ class AnimationManager {
 
                 const { tmodel, originalKey } = record;
                 const isCurrent = AnimationUtil.isCurrentRecord(record);
+
+                // A normal TModel may have only its background GPU-painted.
+                // WAAPI still owns animation timing and TargetUtil completion;
+                // simply refresh its GPU presentation during native motion.
+                if (isCurrent) {
+                    tmodel.gpuSurfaceOwner?.requestParticleRender();
+                }
 
                 if (isCurrent && record.status !== 'finished' && ScheduleUtil.shouldPauseTarget(tmodel, originalKey)) {
                     let keys = pauseMap.get(tmodel);
@@ -941,38 +937,57 @@ class AnimationManager {
         return filtered;
     }
         
-    rebaseAutoLayoutTransform(tmodel, tfUpdates) {
-        if (!tmodel.lastBatch) {
-            return false;
+    buildKeyframes(tmodel, batch, baseTfMap) {
+        const totalDuration = Math.max(batch.totalDuration, 1);
+        const keyframes = batch.frames.map(frame => {
+            const out = { ...frame.styleMap };
+            out.offset = frame.keyTime / totalDuration;
+
+            if (Object.keys(frame.tfMap).length) {
+                const tfMap = { ...baseTfMap, ...frame.tfMap };
+                out.transform = TModelUtil.getTransformString(tmodel, tfMap);
+            }
+
+            AnimationUtil.addUnitsToFrame(out);
+
+            return out;
+        });
+
+        return this.filterRedundantKeyframes(keyframes);
+    }
+
+    // A native transform replaces the entire inline transform. Refresh only
+    // the components the batch doesn't animate, once per style flush.
+    syncTransform(tmodel, styleKeys) {
+        const batch = tmodel.lastBatch;
+        const state = this.transformEffects.get(batch);
+        if (!state) {
+            return;
         }
 
-        const cutTime = Math.min(
-            TUtil.now() - tmodel.lastBatch.startTime,
-            tmodel.lastBatch.totalDuration
-        );
+        const { effect, baseTfMap } = state;
+        let changed = false;
+        for (const key of styleKeys) {
+            if (!TargetData.isTransformKey(key) || batch.keyMap[key]) {
+                continue;
+            }
 
-        const batch = this.cutLastBatch(tmodel, tmodel.lastBatch, cutTime);
-
-        AnimationUtil.rebaseCutBatchMeta(tmodel, batch);
-
-        for (const frame of batch.frames) {
-            for (const [key, value] of Object.entries(tfUpdates)) {
-                frame.tfMap[key] = value;
+            const value = tmodel.tfMap[key];
+            if (TUtil.isDefined(value) && baseTfMap[key] !== value) {
+                baseTfMap[key] = value;
+                changed = true;
             }
         }
 
-        for (const [key, value] of Object.entries(tfUpdates)) {
-            tmodel.tfMap[key] = value;
-            tmodel.val(key, value);
-            tmodel.actualValues[key] = value;
+        if (!changed) {
+            return;
         }
 
-        this.deleteAnimation(tmodel);
-
-        this.animate(tmodel, batch, AnimationUtil.getAnimationHooks());
-
-        return true;
-    }    
+        // Keep the same Animation, time, easing, records and completion hooks.
+        const frames = this.buildKeyframes(tmodel, batch, baseTfMap);
+        effect.setKeyframes(frames);
+        tmodel.finalKeyframe = frames[frames.length - 1];
+    }
 }
 
 export { AnimationManager };

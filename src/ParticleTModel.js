@@ -5,6 +5,7 @@ import { ParticleRuntime } from "./ParticleRuntime.js";
 import { ParticleUtil } from "./ParticleUtil.js";
 import { ParticleChild } from "./ParticleChild.js";
 import { TargetParser } from "./TargetParser.js";
+import { TargetExecutor } from "./TargetExecutor.js";
 import { TargetUtil } from "./TargetUtil.js";
 import { TUtil } from "./TUtil.js";
 import { App, getRunScheduler } from "./App.js";
@@ -22,7 +23,13 @@ class ParticleTModel extends TModel {
         this.particleValuesDirty = false;
         this.particleRenderRequested = false;
 
-        this.childHandles = [];
+        // Presentation-only GPU surfaces attached to normal TModels. Unlike
+        // childHandles, these DO NOT have a ParticleRuntime program or index.
+        this.gpuSurfaceModels = new Set();
+
+        this.childHandles = []; // Flat draw order (GPU indices stay stable during appends).
+        this.gpuTreeRoots = []; // Separate logical hierarchy (not in draw buffers).
+        this.pendingGpuGroupInitialTargets = [];
         this.childTargetValues = {};
         this.childTransitions = {};
         this.pendingGpuChildren = {};
@@ -46,6 +53,38 @@ class ParticleTModel extends TModel {
         this.particleRenderer = new ParticleRenderer(this);
     }
 
+    registerTModelSurface(model) {
+        const models = this.gpuSurfaceModels ??= new Set();
+        if (!model || models.has(model)) {
+            return;
+        }
+        models.add(model);
+        Object.defineProperty(model, 'gpuSurfaceOwner', {
+            value: this, writable: true, configurable: true, enumerable: false
+        });
+        if (this.hasDom?.() && this.particleRenderer) {
+            this.syncParticleRenderer()
+                .then(ready => { if (ready) { this.requestParticleRender(); } })
+                .catch(error => console.error(error));
+        }
+    }
+
+    unregisterTModelSurface(model) {
+        if (!this.gpuSurfaceModels?.delete(model)) {
+            return;
+        }
+        model.$dom?.element?.removeAttribute?.('data-targetjs-gpu-surface');
+        if (model.gpuSurfaceOwner === this) {
+            model.gpuSurfaceOwner = undefined;
+        }
+        this.requestParticleRender();
+    }
+
+    hasGpuPresentation() {
+        return this.gpuChildrenEnabled || (this.gpuSurfaceModels?.size ?? 0) > 0 ||
+            (this.particleRenderer?.sharedGpuMembers?.size ?? 0) > 0;
+    }
+
     async onDomAvailable() {
         if (this.restoringParticleRuntime) {
             return;
@@ -55,6 +94,11 @@ class ParticleTModel extends TModel {
 
         if (ready) {
             this.particleRuntime.markPendingRenderReady();
+            // Models may register their surfaces before the root has a DOM.
+            // The first WebGPU frame must be presented even without particles.
+            if (this.gpuSurfaceModels?.size) {
+                this.requestParticleRender();
+            }
         }
     }
     
@@ -125,7 +169,7 @@ class ParticleTModel extends TModel {
     }
 
     async syncParticleRendererNow() {
-        if (!this.gpuChildrenEnabled || !this.hasDom()) {
+        if (!this.hasGpuPresentation() || !this.hasDom()) {
             return false;
         }
 
@@ -158,7 +202,7 @@ class ParticleTModel extends TModel {
     }
 
     requestParticleRender() {
-        if (this.restoringParticleRuntime || !this.gpuChildrenEnabled ||
+        if (this.restoringParticleRuntime || !this.hasGpuPresentation() ||
                 !this.isVisible() || !this.hasDom() || this.particleRenderRequested) {
             return;
         }
@@ -198,14 +242,27 @@ class ParticleTModel extends TModel {
         }
     }
     
-    getChildrenRenderer() {
-        if (!TUtil.webGpuAvailable) {
-            return "dom";
-        }
-        
-        const target = this.targets[TargetUtil.currentTargetName];
+    getChildrenRenderer(definition, key = TargetUtil.currentTargetName) {
+        return TargetExecutor.getRequestedChildRenderer(this, definition, key);
+    }
 
-        return target?.renderer || "auto";
+    // Compatibility entrypoint: TargetExecutor.addNamedChild() now owns the
+    // renderer/lifecycle decision. This class provides the GPU backend only.
+    addActivatedChild(key, definition) {
+        return TargetExecutor.addNamedChild(this, key, definition);
+    }
+
+    // Fast GPU-only node construction. This does not execute HTML, fetches,
+    // sequential collections, or their target lifecycles.
+    addGpuActivatedChild(key, definition) {
+        const child = this.addGpuChildTree(this, TargetUtil.getTargetName(key), definition);
+        if (child?.isGpuGroup && definition.isInFlow !== false &&
+                !Object.hasOwn(definition, 'x') && !Object.hasOwn(definition, 'y')) {
+            child.gpuAutoFlow = true;
+        }
+        this.layoutActivatedGpuRoots();
+        this.finalizeChildrenTarget(key);
+        return child;
     }
 
     canRenderChildren(values) {
@@ -248,18 +305,44 @@ class ParticleTModel extends TModel {
         return ParticleUtil.affectsChildLayout(key);
     }
 
-    getChild(index) {
-        if (!this.gpuChildrenEnabled || typeof index !== "number") {
-            return super.getChild(index);
+    getGpuLogicalRoots() {
+        const roots = [...this.gpuTreeRoots];
+        const seen = new Set(roots);
+        for (const child of this.childHandles) {
+            if (child.parent === this && !seen.has(child)) {
+                roots.push(child);
+                seen.add(child);
+            }
         }
+        return roots;
+    }
 
-        return this.childHandles[index];
+    getChild(index) {
+        if (typeof index === "number") {
+            const ordinary = super.getChildren();
+            if (index < ordinary.length) {
+                return ordinary[index];
+            }
+            const gpuIndex = index - ordinary.length;
+            return this.gpuTreeRoots[gpuIndex] ?? this.getGpuLogicalRoots()[gpuIndex];
+        }
+        return super.getChild(index) ?? this.getGpuLogicalRoots().find(child => child.type === index || child.oid === index);
     }
 
     getChildren() {
-        const children = super.getChildren();
+        return [...super.getChildren(), ...this.getGpuLogicalRoots()];
+    }
 
-        return this.gpuChildrenEnabled ? [...children, ...this.childHandles] : children;
+    getGpuDrawables() {
+        return this.getGpuDrawOrder().map(index => this.childHandles[index]);
+    }
+
+    getLayoutChildren() {
+        const children = super.getChildren();
+        if (!this.gpuChildrenEnabled) {
+            return children;
+        }
+        return [...children, ...(this.gpuTreeRoots ?? []).filter(root => !root.isGpuGroup)];
     }
 
     getChildValue(index, key) {
@@ -511,7 +594,7 @@ class ParticleTModel extends TModel {
             }
 
             if (layoutChanged) {
-                child.actualValues.isVisible = child.calcVisibility();
+                child.calcVisibility();
             }
         }
     }
@@ -553,9 +636,18 @@ class ParticleTModel extends TModel {
 
         delete this.childTargetValues[targetName];
 
+        const runtime = this.particleRuntime;
+        // Execution ids are scoped to a child. Reuse each property's id
+        // within this batch instead of creating thousands of unique keys.
+        const batchId = ++runtime.imperativeSequenceCount;
         for (let index = 0; index < targetValues.length; index++) {
-            for (const [property, specification] of Object.entries(targetValues[index] || {})) {
-            this.particleRuntime.setImperativeTarget(index, property, specification, undefined, undefined, undefined, key, this);
+            const properties = targetValues[index];
+            if (!properties) { continue; }
+            for (const property of Object.keys(properties)) {
+                const specification = properties[property];
+                if (!runtime.tryStartScalar(index, property, specification, key, batchId)) {
+                    runtime.setImperativeTarget(index, property, specification, undefined, undefined, undefined, key, this);
+                }
             }
         }
 
@@ -572,14 +664,30 @@ class ParticleTModel extends TModel {
 
     addChild(child, index = this.addedChildren.length + this.allChildrenList.length) {
         if (child && typeof child === "object" && !(child instanceof TModel) && ParticleUtil.isChildrenTarget(TargetUtil.currentTargetName)) {
-            const renderer = this.getChildrenRenderer();
+            const renderer = this.getChildrenRenderer(child);
 
             if (renderer !== "dom") {
                 const childDefinition = TUtil.cloneTargetDefinition(child);
-
+                // A runtime-created child with HTML, events, fetches or nested
+                // sequential targets needs ordinary TModel lifecycle. Do not
+                // silently turn it into a GPU primitive and drop those targets.
+                if (renderer === "gpu" &&
+                        TargetExecutor.requiresFullTModel(childDefinition, new WeakSet(), TargetExecutor.canUseGpu3D(this))) {
+                    const type = childDefinition.id || `${this.oid}_`;
+                    const child = TargetExecutor.createRoutedTModel(this, type, childDefinition, renderer);
+                    const result = super.addChild(child, index);
+                    TargetExecutor.attachGpuSurface(this, child, childDefinition, renderer);
+                    return result;
+                }
+                if (renderer === "gpu" && TargetParser.hasNestedChildren(childDefinition)) {
+                    this.addGpuChildTree(this, `instance${this.gpuTreeRoots.length}`, childDefinition);
+                    return this;
+                }
                 if (renderer === "gpu" || this.canRenderChildren(childDefinition)) {
-                    this.addGpuChild(childDefinition);
-
+                    const leaf = this.addGpuChild(childDefinition);
+                    if (leaf) {
+                        this.gpuTreeRoots.push(leaf);
+                    }
                     return this;
                 }
             }
@@ -588,13 +696,515 @@ class ParticleTModel extends TModel {
         return super.addChild(child, index);
     }
 
-    addGpuChild(definition) {
+    addGpuChildTree(parent, name, definition) {
+        const root = TargetExecutor.addChildTree(parent, name, definition, this);
+        this.queueInitialGpuGroupTargets(root);
+        return root;
+    }
+
+    queueInitialGpuGroupTargets(node) {
+        if (!node) {
+            return;
+        }
+
+        if (node.isGpuGroup) {
+            for (const [key, target] of Object.entries(node.targets ?? {})) {
+                const property = TargetUtil.getTargetName(key);
+                if (!['x', 'y', 'z', 'translateZ', 'width', 'height', 'rotate', 'rotateX', 'rotateY', 'rotateZ', 'scale', 'opacity'].includes(property) || !TargetParser.isTargetSpecObject(target)) {
+                    continue;
+                }
+
+                const steps = target.steps;
+                if (steps === undefined || (typeof steps !== 'function' && !Array.isArray(steps) && !(Number(steps) > 0))) {
+                    continue;
+                }
+
+                this.pendingGpuGroupInitialTargets.push({ node, key, target });
+            }
+        }
+
+        for (const child of node.logicalChildren ?? []) {
+            this.queueInitialGpuGroupTargets(child);
+        }
+    }
+
+    cancelInitialGpuGroupTarget(node, key) {
+        this.pendingGpuGroupInitialTargets = this.pendingGpuGroupInitialTargets.filter(entry =>
+            entry.node !== node || TargetUtil.getTargetName(entry.key) !== TargetUtil.getTargetName(key));
+    }
+
+    startInitialGpuGroupTargets() {
+        const pending = this.pendingGpuGroupInitialTargets.splice(0);
+        for (const { node, key, target } of pending) {
+            if (!node.exists()) {
+                continue;
+            }
+            Promise.resolve(this.particleRuntime.setGroupTarget(node, key, target)).catch(error => console.error(error));
+        }
+    }
+
+    // `dim` is TargetJS shorthand for the same width and height. GPU children
+    // store those separately, so expand the alias before compiling render and
+    // runtime targets. Preserve explicit width/height overrides, and put the
+    // dimensions first so x()/y() functions can read them during construction.
+    normalizeGpuDimensions(definition) {
+        if (!Object.prototype.hasOwnProperty.call(definition, 'dim')) {
+            return definition;
+        }
+
+        const { dim, ...rest } = definition;
+        return {
+            ...(!Object.prototype.hasOwnProperty.call(rest, 'width') ? { width: dim } : {}),
+            ...(!Object.prototype.hasOwnProperty.call(rest, 'height') ? { height: dim } : {}),
+            ...rest
+        };
+    }
+
+    // Root and nested groups share the same GPU owner. Only drawable leaves
+    // receive a GPU index; groups consume no buffer slot.
+    addGpuLogicalChild(parent, name, definition) {
+        definition = this.normalizeGpuDimensions(definition);
+        if (definition.renderer === 'dom') {
+            throw new Error("DOM nodes inside a GPU instance require a renderer boundary");
+        }
+        const isGroup = TargetParser.hasNestedChildren(definition);
+        let node;
+        if (isGroup) {
+            node = new ParticleChild(this, -1);
+            node.isGpuGroup = true;
+            node.parent = parent;
+            node.type = name;
+            node.oid = `${this.oid}_group_${this.childGeneration++}`;
+            node.targets = definition;
+            // Resolve fixed fields before functions so parent-dependent widths
+            // and heights can read already established sibling values.
+            const structuralKeys = new Set(TargetParser.getNestedChildren(definition).map(([key]) => key));
+            const fields = Object.entries(definition).filter(([key, value]) =>
+                !structuralKeys.has(key) &&
+                !/^on[A-Z]/.test(key) &&
+                key !== 'asChild' &&
+                key !== 'renderer' &&
+                !(value && typeof value === 'object' && value.active === false)
+            );
+            for (const [key, value] of fields) {
+                if (typeof value === 'function') {
+                    continue;
+                }
+
+                const v = TargetParser.isTargetSpecObject(value) ? value.value : value;
+
+                if (typeof v === 'function') {
+                    continue;
+                }
+
+                node.actualValues[TargetUtil.getTargetName(key)] =
+                    TargetParser.getInitialTargetValue(node, key, value);
+            }
+            for (const [key, value] of fields) {
+                if (typeof value === 'function' && ParticleUtil.isGpuTarget(key)) {
+                    node.actualValues[TargetUtil.getTargetName(key)] = value.call(node);
+                }
+            }
+            // Preserve the initial positioned coordinates independently from the
+            // animated target values (same baseline convention as DOM TModels).
+            // Out-of-flow groups never receive a Viewport flow position.
+            if (Number.isFinite(Number(node.actualValues.x))) {
+                node.x = Number(node.actualValues.x);
+            }
+            if (Number.isFinite(Number(node.actualValues.y))) {
+                node.y = Number(node.actualValues.y);
+            }
+            if (Object.prototype.hasOwnProperty.call(definition, 'backgroundColor')) {
+                const self = this.addGpuChild({
+                    x: 0, y: 0,
+                    width() { return this.parent.getWidth(); },
+                    height() { return this.parent.getHeight(); },
+                    backgroundColor: definition.backgroundColor,
+                    opacity: 1,
+                    borderRadius: definition.borderRadius ?? 0
+                }, node, '$self');
+                node.selfParticle = self;
+            }
+        } else {
+            node = this.addGpuChild(definition, parent, name);
+        }
+        if (!node) {
+            return node;
+        }
+        if (parent === this) {
+            this.gpuTreeRoots.push(node);
+        } else {
+            parent.logicalChildren.push(node);
+        }
+        return node;
+    }
+
+    // Functions on logical groups must remain responsive to the owner's layout.
+    // An explicit setTarget() takes precedence over a declarative x/y/size function.
+    refreshGpuGroupLayoutValues(group) {
+        if (!group?.isGpuGroup) {
+            return false;
+        }
+
+        let changed = false;
+        for (const key of ['width', 'height', 'x', 'y']) {
+            const definition = group.targets?.[key];
+            if (typeof definition !== 'function') {
+                continue;
+            }
+            const manual = key === 'x' || key === 'y'
+                ? group.gpuManualPositionAxes?.[key]
+                : group.gpuManualDimensionAxes?.[key];
+            if (manual) {
+                continue;
+            }
+            const value = Number(definition.call(group));
+            if (!Number.isFinite(value) || ((key === 'width' || key === 'height') && value < 0)) {
+                continue;
+            }
+            if (group.actualValues[key] !== value) {
+                group.actualValues[key] = value;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    // Reuse the *same Viewport implementation* used by normal DOM TModels.
+    // TModel.createViewport() only requires a container-shaped object; the
+    // ParticleChild supplies its margins, padding, overflow, and content metrics.
+    // Unlike a DOM model, the logical group is never inserted into LocationManager.
+    layoutGpuLogicalChildren(parent) {
+        let changed = this.refreshGpuGroupLayoutValues(parent);
+        const children = parent.logicalChildren;
+        if (!children?.length) {
+            return changed;
+        }
+
+        // Compute each group's responsive dimensions before the viewport decides
+        // whether that child fits in the current row.
+        for (const child of children) {
+            changed = this.refreshGpuGroupLayoutValues(child) || changed;
+        }
+
+        const viewport = TModel.prototype.createViewport.call(parent);
+
+        for (const child of children) {
+            // ParticleChild.isInFlow() is false for nested GPU leaves because
+            // they must not enter the OUTER LocationManager. Locally, use the
+            // actual or declarative isInFlow flag. In particular, explosion
+            // fragments are explicitly positioned out of flow: Viewport must
+            // not replace their initial child.x/y with its current flow cursor.
+            const participatesInFlow = (child.val('isInFlow') ?? child.targets?.isInFlow) !== false;
+            if (participatesInFlow) {
+                const oldX = child.x;
+                const oldY = child.y;
+                viewport.setCurrentChild(child);
+                viewport.setLocation();
+                if (viewport.isOverflow()) {
+                    viewport.overflow();
+                    viewport.setLocation();
+                }
+                if (child.x !== oldX || child.y !== oldY) {
+                    changed = true;
+                }
+
+                if (TUtil.isNumber(child.val('appendNewLine'))) {
+                    viewport.appendNewLine();
+                } else {
+                    viewport.nextLocation();
+                }
+            }
+
+            changed = this.layoutGpuLogicalChildren(child) || changed;
+        }
+        parent.calcContentWidthHeight();
+        return changed;
+    }
+
+    // The owner continues to position its root logical groups. Nested children
+    // flow in their parent's own coordinates using TModel/Viewport, with the
+    // GPU renderer composing all transforms into a single drawable buffer.
+    layoutActivatedGpuRoots() {
+        const roots = this.gpuTreeRoots ?? [];
+        if (!roots.length) {
+            return false;
+        }
+
+        let changed = false;
+        for (const root of roots) {
+            changed = this.refreshGpuGroupLayoutValues(root) || changed;
+        }
+
+        if (roots.some(root => root.gpuAutoFlow)) {
+            const gap = Math.max(0, Number(this.val('gap')) || 0);
+            const left = Number(this.getPaddingLeft?.()) || 0;
+            const top = Number(this.getPaddingTop?.()) || 0;
+            const right = Math.max(left, (Number(this.getWidth()) || 0) -
+                (Number(this.getPaddingRight?.()) || 0));
+            let x = left;
+            let y = top;
+            let rowHeight = 0;
+
+            for (const root of roots) {
+                if (!root.gpuAutoFlow || !root.isInFlow()) {
+                    continue;
+                }
+                const width = Math.max(0, Number(root.getWidth()) || 0);
+                const height = Math.max(0, Number(root.getHeight()) || 0);
+                if (x > left && x + width > right) {
+                    x = left;
+                    y += rowHeight + gap;
+                    rowHeight = 0;
+                }
+                if (!root.gpuManualPositionAxes?.x && root.actualValues.x !== x) {
+                    root.actualValues.x = x;
+                    changed = true;
+                }
+                if (!root.gpuManualPositionAxes?.y && root.actualValues.y !== y) {
+                    root.actualValues.y = y;
+                    changed = true;
+                }
+                x += width + gap;
+                rowHeight = Math.max(rowHeight, height);
+            }
+        }
+
+        // Run this even when no root is auto-flow (such as slider with x()).
+        for (const root of roots) {
+            changed = this.layoutGpuLogicalChildren(root) || changed;
+        }
+
+        if (changed) {
+            this.particleValuesDirty = true;
+            this.particleRenderer.boundsDirty = true;
+            this.requestParticleRender();
+        }
+        return changed;
+    }
+
+    getGpuDrawOrder() {
+        if (!this.gpuTreeRoots?.length) {
+            return this.childHandles.map((child, index) => index);
+        }
+        const ordered = [];
+        const seen = new Set();
+        for (const root of this.gpuTreeRoots) {
+            for (const leaf of this.getGpuDescendantLeaves(root)) {
+                if (leaf.index < 0 || seen.has(leaf.index)) {
+                    continue;
+                }
+                ordered.push(leaf.index);
+                seen.add(leaf.index);
+            }
+        }
+        // Retain compatibility with any pre-existing flat GPU children.
+        for (let i = 0; i < this.childHandles.length; i++) {
+            if (!seen.has(i)) {
+                ordered.push(i);
+            }
+        }
+        return ordered;
+    }
+
+    getInstance(index) {
+        return this.gpuTreeRoots[index] ?? super.getChildren()[index];
+    }
+
+    getInstances() {
+        return this.gpuTreeRoots.length ? this.gpuTreeRoots : super.getChildren();
+    }
+
+    getGpuDescendantLeaves(node, out = []) {
+        // A drawable GPU leaf may own logical children such as explosion fragments.
+        // The parent's own draw slot remains in the buffer before its descendants.
+        if (node.index >= 0) {
+            out.push(node);
+        } else if (node.selfParticle) {
+            out.push(node.selfParticle);
+        }
+        for (const child of node.logicalChildren) {
+            this.getGpuDescendantLeaves(child, out);
+        }
+        return out;
+    }
+
+    expandGpuChildren(node, key, value) {
+        // Match the ordinary children lifecycle: register -> finalize -> render.
+        // A later activation must not leave pending GPU children unfinalized.
+        return TargetUtil.withContext(this, 'children', () => {
+            TargetExecutor.addChildrenTree(node, key, value, this);
+            // Layout before the first render so new GPU leaves never briefly
+            // overlap at (0, 0) while waiting for the next owner layout pass.
+            this.layoutActivatedGpuRoots();
+            this.finalizeChildrenTarget('children');
+            this.requestParticleRender();
+        });
+    }
+
+    // Produce GPU fragments inside an existing drawable child's logical hierarchy.
+    // No DOM capture or secondary TModel/canvas is needed for solid-color sources.
+    explodeGpuChild(node, key = 'explodeChildren') {
+        if (!node?.exists() || node.gpuOwner !== this) {
+            return Promise.resolve(false);
+        }
+
+        const target = node.targets[key];
+        if (!target || target.renderer === 'dom') {
+            throw new Error('GPU explodeChildren requires renderer: "gpu" on a GPU child.');
+        }
+
+        const resolve = value => typeof value === 'function' ? value.call(node) : value;
+        const source = resolve(target.source ?? target.dom) ?? node;
+        const sourceWidth = Number(source?.getWidth?.() ?? node.getWidth());
+        const sourceHeight = Number(source?.getHeight?.() ?? node.getHeight());
+
+        if (!(sourceWidth > 0) || !(sourceHeight > 0)) {
+            throw new RangeError('GPU explodeChildren requires positive source dimensions.');
+        }
+
+        const countValue = resolve(target.instances);
+        const count = countValue === undefined ? undefined : Math.floor(Number(countValue));
+        const maxFragments = 20000;
+        if (count !== undefined && (!Number.isFinite(count) || count < 0 || count > maxFragments)) {
+            throw new RangeError(`GPU explodeChildren instances must be between 0 and ${maxFragments}.`);
+        }
+
+        const sourceColor = source?.val?.('backgroundColor') ??
+            source?.val?.('background') ?? node.val('backgroundColor') ??
+            node.val('background') ?? '#ffffff';
+        const fragments = [];
+        let nextX = 0;
+        let rowY = 0;
+        let rowHeight = 0;
+        const epsilon = 1e-7;
+
+        // Plan everything before mutating the live GPU draw buffer.
+        for (let i = 0; i < (count ?? maxFragments); i++) {
+            const raw = typeof target.value === 'function'
+                ? target.value.call(node, i)
+                : target.value ?? {};
+
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+                throw new TypeError(`GPU explodeChildren fragment ${i} must be an object.`);
+            }
+
+            const numeric = (property, fallback) => {
+                const value = raw[property] === undefined ? fallback : raw[property];
+                return Number(typeof value === 'function' ? value.call(node, i) : value);
+            };
+
+            const requestedWidth = numeric('width', 10);
+            const requestedHeight = numeric('height', 10);
+            if (!(requestedWidth > 0) || !(requestedHeight > 0)) {
+                throw new RangeError(`GPU explodeChildren fragment ${i} requires positive width and height.`);
+            }
+
+            if (raw.x === undefined && nextX >= sourceWidth - epsilon) {
+                nextX = 0;
+                rowY += rowHeight;
+                rowHeight = 0;
+            }
+
+            if (count === undefined && rowY >= sourceHeight - epsilon) {
+                break;
+            }
+
+            const x = numeric('x', nextX);
+            const y = numeric('y', rowY);
+            if (!Number.isFinite(x) || !Number.isFinite(y) ||
+                    x < 0 || y < 0 || x >= sourceWidth || y >= sourceHeight) {
+                throw new RangeError(`GPU explodeChildren fragment ${i} lies outside its source.`);
+            }
+
+            const width = Math.min(requestedWidth, sourceWidth - x);
+            const height = Math.min(requestedHeight, sourceHeight - y);
+            fragments.push({
+                ...raw,
+                x, y, width, height,
+                isInFlow: false,
+                // Image/texture sampling is not implemented for GPU-child sources.
+                // Render a shape using the source color rather than a DOM screenshot.
+                image: false,
+                // DOM accepts `background`; normalize it for WebGPU's `backgroundColor`.
+                backgroundColor: raw.backgroundColor ?? raw.background ?? sourceColor
+            });
+
+            if (raw.x === undefined) {
+                nextX = x + width;
+            }
+            rowHeight = Math.max(rowHeight, y - rowY + height);
+        }
+
+        return TargetUtil.withContext(this, key, () => {
+            // Find prior fragments in the logical tree rather than an extra list.
+            // That also works after a runtime snapshot has been restored.
+            const prefix = `${TargetUtil.getTargetName(key)}[`;
+            const previous = node.logicalChildren.filter(child => child.type?.startsWith(prefix));
+            for (const existing of previous) {
+                if (existing.exists()) {
+                    this.removeGpuLogicalChild(existing);
+                }
+            }
+
+            for (let i = 0; i < fragments.length; i++) {
+                const fragment = this.addGpuChildTree(node, `${key}[${i}]`, fragments[i]);
+                if (!fragment) {
+                    throw new Error(`Unable to create GPU explosion fragment ${i}.`);
+                }
+            }
+
+            if (!fragments.length) {
+                return Promise.resolve(true);
+            }
+
+            const result = this.finalizeChildrenTarget(key);
+            return result?.renderReady
+                ? result.renderReady.then(values => values.every(value => value === true))
+                : Promise.resolve(true);
+        });
+    }
+
+    removeGpuLogicalChild(node) {
+        const leaves = this.getGpuDescendantLeaves(node);
+        const dispose = current => {
+            if (current.isGpuGroup) {
+                this.particleRuntime?.cancelGroupTargets(current);
+            }
+            current.disposed = true;
+            for (const child of current.logicalChildren) {
+                dispose(child);
+            }
+        };
+        for (const leaf of leaves) {
+            this.removeChild(leaf);
+        }
+        const siblings = node.parent === this ? this.gpuTreeRoots : node.parent?.logicalChildren;
+        const index = siblings?.indexOf(node) ?? -1;
+        if (index >= 0) {
+            siblings.splice(index, 1);
+        }
+        dispose(node);
+        if (node.parent === this && node.gpuAutoFlow) {
+            this.layoutActivatedGpuRoots();
+        }
+        return this;
+    }
+
+    addGpuChild(definition, logicalParent = this, name) {
+        definition = this.normalizeGpuDimensions(definition);
         const originalTargetName = TargetUtil.currentTargetName;
         const index = this.childHandles.length;
 
         this.gpuChildrenEnabled = true;
 
         const handle = new ParticleChild(this, index);
+        handle.gpuOwner = this;
+        handle.parent = logicalParent;
+        handle.targets = definition;
+        if (name) {
+            handle.type = name;
+        }
         handle.oid = `${this.oid}_${this.childGeneration}`;
         
         this.childHandles[index] = handle;
@@ -602,7 +1212,12 @@ class ParticleTModel extends TModel {
         this.childTargetMaps[index] = handle.allTargetMap;
 
         try {
-            const compiled = this.prepareInitialGpuChildRuntime(ParticleUtil.compileChildDefinition(handle, definition), definition);
+            const gpuDefinition = Object.fromEntries(Object.entries(definition).filter(([key, value]) =>
+                key !== 'renderer' && key !== 'asChild' &&
+                !/^on[A-Z]/.test(key) &&
+                !(value && typeof value === 'object' && value.active === false)
+            ));
+            const compiled = this.prepareInitialGpuChildRuntime(ParticleUtil.compileChildDefinition(handle, gpuDefinition), gpuDefinition);
             const child = this.createGpuChild(compiled.renderDefinition);
 
             if (!child) {
@@ -614,6 +1229,16 @@ class ParticleTModel extends TModel {
             }
 
             Object.assign(handle.actualValues, child.initial);
+
+            // Keep the original local position in child.x/y, separate from
+            // actualValues.x/y which change during setTarget animations.
+            // Viewport may subsequently replace these for in-flow children.
+            if (Number.isFinite(Number(handle.actualValues.x))) {
+                handle.x = Number(handle.actualValues.x);
+            }
+            if (Number.isFinite(Number(handle.actualValues.y))) {
+                handle.y = Number(handle.actualValues.y);
+            }
 
             this.childActualValues[index] = handle.actualValues;
             this.childTargetMaps[index] = handle.allTargetMap;
@@ -636,7 +1261,7 @@ class ParticleTModel extends TModel {
 
             App.tmodelIdMap[handle.oid] = handle;
 
-            return true;
+            return handle;
         } catch (error) {
             this.childHandles.pop();
             this.childActualValues.pop();
@@ -700,8 +1325,20 @@ class ParticleTModel extends TModel {
 
 
     removeChild(child) {
+        if (child instanceof ParticleChild && child.isGpuGroup) {
+            return this.removeGpuLogicalChild(child);
+        }
+
         if (!this.gpuChildrenEnabled || !(child instanceof ParticleChild)) {
             return super.removeChild(child);
+        }
+
+        // A drawable GPU node can also own children (e.g. impact fragments).
+        // Remove its logical subtree before removing its draw-buffer slot.
+        for (const descendant of [...(child.logicalChildren || [])]) {
+            if (descendant.exists()) {
+                this.removeGpuLogicalChild(descendant);
+            }
         }
 
         const index = this.childHandles.indexOf(child);
@@ -727,7 +1364,13 @@ class ParticleTModel extends TModel {
         }
 
         child.index = -1;
-
+        child.disposed = true;
+        const siblings = child.parent === this ? this.gpuTreeRoots : child.parent?.logicalChildren;
+        const logicalIndex = siblings?.indexOf(child) ?? -1;
+        if (logicalIndex >= 0) {
+            siblings.splice(logicalIndex, 1);
+        }
+        
         for (let i = index; i < this.childHandles.length; i++) {
             this.childHandles[i].index = i;
         }
@@ -836,11 +1479,11 @@ class ParticleTModel extends TModel {
     }
 
     finalizeChildrenTarget(key) {
-        if (!ParticleUtil.isChildrenTarget(key) && !TargetParser.isExplodeChildrenTarget(key)) {
+        const pending = this.pendingGpuChildren[key];
+        if (!ParticleUtil.isChildrenTarget(key) &&
+            !TargetParser.isExplodeChildrenTarget(key) && !pending) {
             return false;
         }
-
-        const pending = this.pendingGpuChildren[key];
 
         if (!pending?.children.length) {
             return false;
@@ -860,11 +1503,12 @@ class ParticleTModel extends TModel {
             this.particleRuntime.queueStart(index);
         }
 
+        let renderReady;
         if (this.hasDom()) {
             const childHandles = pending.children.map(({ index }) => this.childHandles[index]);
             const particlesReady = this.particleRenderer.setParticles(this.childHandles);
 
-            const renderReady = TargetParser.isExplodeChildrenTarget(key) && this.explodeCapturePromise
+            renderReady = TargetParser.isExplodeChildrenTarget(key) && this.explodeCapturePromise
                 ? Promise.all([particlesReady, this.explodeCapturePromise])
                 : Promise.all([particlesReady]);
 
@@ -873,7 +1517,9 @@ class ParticleTModel extends TModel {
                     return;
                 }
 
-                const liveIndexes = childHandles.filter(child => child && child.index >= 0 && this.childHandles[child.index] === child).map(child => child.index);
+                const liveIndexes = childHandles
+                    .filter(child => child && child.index >= 0 && this.childHandles[child.index] === child)
+                    .map(child => child.index);
 
                 this.particleRuntime.markRenderReady(liveIndexes);
             }).catch(error => console.error(error));
@@ -881,7 +1527,8 @@ class ParticleTModel extends TModel {
 
         return {
             handled: true,
-            steps: 0
+            steps: 0,
+            renderReady
         };
     }
 
@@ -1300,6 +1947,8 @@ class ParticleTModel extends TModel {
             return;
         }
 
+        // Reflow on container width/gap changes as well as on insertion.
+        this.layoutActivatedGpuRoots();
         this.completeLayoutEpoch = epoch;
         this.completeLayoutState = this.getLayoutState();
 
@@ -1415,7 +2064,7 @@ class ParticleTModel extends TModel {
             }
 
             if (layoutChanged) {
-                child.actualValues.isVisible = child.calcVisibility();
+                child.calcVisibility();
             }
         }
 
@@ -1442,7 +2091,24 @@ class ParticleTModel extends TModel {
     }
 
     getRuntimeSnapshotFields() {
+        const serialize = node => ({
+            isGroup: node.isGpuGroup,
+            type: node.type,
+            oid: node.oid,
+            index: node.isGpuGroup ? undefined : node.index,
+            selfIndex: node.selfParticle?.index,
+            actualValues: node.isGpuGroup ? { ...node.actualValues } : undefined,
+            animations: node.isGpuGroup ? this.particleRuntime.snapshotGroupAnimations(node) : undefined,
+            targets: node.isGpuGroup ? node.targets : undefined,
+            deferredChildren: node.deferredChildren,
+            collectionCounts: node.collectionCounts,
+            gpuAutoFlow: node.gpuAutoFlow,
+            gpuManualPositionAxes: node.gpuManualPositionAxes && { ...node.gpuManualPositionAxes },
+            gpuManualDimensionAxes: node.gpuManualDimensionAxes && { ...node.gpuManualDimensionAxes },
+            children: node.logicalChildren.map(serialize)
+        });
         return {
+            gpuLogicalTreeStates: this.gpuTreeRoots.map(serialize),
             childHandleRuntimeStates: this.childHandles.map(child => ({
                 oid: child.oid,
                 x: child.x,
@@ -1458,7 +2124,8 @@ class ParticleTModel extends TModel {
     }
 
     excludeRuntimeSnapshotField(key) {
-        return ParticleUtil.isTransientRuntimeField(key);
+        return key === 'gpuTreeRoots' || key === 'gpuSurfaceModels' ||
+            ParticleUtil.isTransientRuntimeField(key);
     }
     
     restoreRuntimeDerivedState() {
@@ -1468,6 +2135,7 @@ class ParticleTModel extends TModel {
         this.childTargetMaps ||= [];
         const childHandleRuntimeStates = this.childHandleRuntimeStates || [];
 
+        this.pendingGpuGroupInitialTargets = [];
         this.childHandles = this.childActualValues.map((values, index) => {
             const child = new ParticleChild(this, index);
             const runtimeState = childHandleRuntimeStates[index];
@@ -1507,6 +2175,44 @@ class ParticleTModel extends TModel {
 
         delete this.childHandleRuntimeStates;
 
+        const restoredGroups = new Map();
+        const restoreNode = (state, parent) => {
+            let node;
+            if (state.isGroup) {
+                node = new ParticleChild(this, -1);
+                node.isGpuGroup = true;
+                node.actualValues = { ...state.actualValues };
+                node.targets = state.targets || {};
+                node.deferredChildren = state.deferredChildren;
+                node.collectionCounts = state.collectionCounts;
+                if (state.animations?.length) { restoredGroups.set(node, state.animations); }
+            } else {
+                node = this.childHandles[state.index];
+                if (!node) {
+                    return undefined;
+                }
+            }
+            node.parent = parent;
+            node.gpuOwner = this;
+            node.type = state.type;
+            node.oid = state.oid;
+            node.gpuAutoFlow = state.gpuAutoFlow === true;
+            node.gpuManualPositionAxes = state.gpuManualPositionAxes && { ...state.gpuManualPositionAxes };
+            node.gpuManualDimensionAxes = state.gpuManualDimensionAxes && { ...state.gpuManualDimensionAxes };
+            node.logicalChildren = (state.children || []).map(child => restoreNode(child, node)).filter(Boolean);
+            if (state.selfIndex !== undefined) {
+                node.selfParticle = this.childHandles[state.selfIndex];
+                if (node.selfParticle) {
+                    node.selfParticle.parent = node;
+                    node.selfParticle.gpuOwner = this;
+                }
+            }
+            return node;
+        };
+        this.gpuTreeRoots = (this.gpuLogicalTreeStates || [])
+            .map(state => restoreNode(state, this)).filter(Boolean);
+        delete this.gpuLogicalTreeStates;
+
         this.childGeneration = Number.isInteger(this.childGeneration) ? this.childGeneration : 0;
         this.particleValuesDirty = false;
         this.particleRenderRequested = false;
@@ -1522,7 +2228,7 @@ class ParticleTModel extends TModel {
         this.restoringParticleRuntime = true;
 
         this.particleRuntime = new ParticleRuntime(this);
-        this.particleRuntime.prepareRestore();
+        this.particleRuntime.prepareRestore(restoredGroups);
 
         this.particleRenderer = new ParticleRenderer(this);
     }
@@ -1547,7 +2253,17 @@ class ParticleTModel extends TModel {
 }
 
 function isParticleTModel(targets) {
-    if (!targets || !TUtil.webGpuAvailable) {
+    if (!targets || !TUtil.webGpuAvailable || TUtil.webGpuDeviceFailed) {
+        return false;
+    }
+
+    if (targets.renderer === 'gpu') {
+        return true;
+    }
+    // A lifecycle/DOM boundary may intentionally contain GPU collections.
+    // Honor the explicit DOM renderer for THIS node and let its children pick
+    // their own renderer, rather than making the container a ParticleTModel.
+    if (targets.renderer === 'dom') {
         return false;
     }
 

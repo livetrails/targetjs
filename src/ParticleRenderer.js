@@ -1,5 +1,6 @@
 
 import { ColorUtil } from "./ColorUtil.js";
+import { ParticleRenderer3D } from "./ParticleRenderer3D.js";
 import { TUtil } from "./TUtil.js";
 
 /**
@@ -20,6 +21,19 @@ class ParticleRenderer {
         this.particleBuffer = undefined;
         this.targetParticleBuffer = undefined;
         this.uniformBuffer = undefined;
+
+        // Geometry-only GPU presentation for ordinary DOM-backed TModels.
+        // Those models still use TargetExecutor/TargetManager/WAAPI.
+        this.surfaceParticleBuffer = undefined;
+        this.surfaceFragmentBuffer = undefined;
+        this.surfaceParticleCount = 0;
+        this.surfacePaintedElements = new Set();
+        this.surfaceResizeObserved = new WeakSet();
+        // One decoded source/GPU texture per URL. The shader's existing image
+        // sampler is rebound per image surface; no separate GPU target program.
+        this.imageTextureCache = new Map();
+        this.ownsImageTextureCache = true;
+        this.surfaceTextureEntries = [];
         
         this.explodeFragmentBuffer = undefined;
         this.explodeTexture = undefined;
@@ -43,43 +57,277 @@ class ParticleRenderer {
         this.targetParticleData = undefined;
 
         this.initializationPromise = undefined;
+
+        // Nested GPU scenes borrow the nearest compatible ancestor's device/pipeline.
+        // One physical canvas is allocated per DOM stacking band, not per explosion.
+        this.sharedGpuOwner = undefined;
+        this.sharedGpuMembers = undefined;
+        this.sharedGpuLayers = undefined;
+        this.sharedGpuFrame = undefined;
+    }
+
+    // Independent canvases share only the device and immutable 2D pipelines.
+    // Each renderer still owns its uniforms, vertex buffers and effect texture.
+    static async openDevice(group) {
+        try {
+            const adapter = await navigator.gpu.requestAdapter();
+            if (this.deviceGroup !== group) {
+                return;
+            }
+            if (!adapter) {
+                throw new Error('No WebGPU adapter available.');
+            }
+
+            const device = await adapter.requestDevice();
+            if (this.deviceGroup !== group) {
+                // The last effect may have been removed during requestDevice().
+                device.destroy();
+                return;
+            }
+            group.device = device;
+            device.lost.then(info => this.failDevice(group, info));
+            device.addEventListener?.('uncapturederror', event => {
+                if (globalThis.GPUOutOfMemoryError && event.error instanceof globalThis.GPUOutOfMemoryError) {
+                    this.failDevice(group, event.error);
+                }
+            });
+            return device;
+        } catch (error) {
+            this.failDevice(group, error);
+        }
+    }
+
+    static failDevice(group, reason) {
+        // Ignore callbacks from a device we deliberately retired.
+        if (this.deviceGroup !== group) {
+            return;
+        }
+        this.deviceGroup = undefined;
+        TUtil.webGpuDeviceFailed = true;
+        TUtil.webGpuAvailable = false;
+        console.warn('TargetJS: WebGPU unavailable. New models will use DOM until reload.', reason);
+        for (const ref of group.clients) {
+            ref.deref()?.stopPresentation();
+        }
+        group.clients.clear();
+        group.pipelines.clear();
+        group.device?.destroy();
+    }
+
+    joinDeviceGroup(group) {
+        this.group = group;
+        // The device must never keep detached pages alive.
+        this.deviceClient = new WeakRef(this);
+        group.clients.add(this.deviceClient);
+    }
+
+    releaseDevice() {
+        const group = this.group;
+        if (!group) {
+            return;
+        }
+        group.clients.delete(this.deviceClient);
+        this.group = this.deviceClient = undefined;
+        if (ParticleRenderer.deviceGroup !== group) {
+            return;
+        }
+        for (const ref of group.clients) {
+            if (ref.deref()) {
+                return;
+            }
+            group.clients.delete(ref);
+        }
+        ParticleRenderer.deviceGroup = undefined;
+        group.pipelines.clear();
+        group.device?.destroy();
+    }
+
+    stopPresentation() {
+        if (this.disposed) {
+            return;
+        }
+        this.failed = true;
+        this.destroy();
+        // The runtime can finish its logical targets without a canvas. In
+        // particular, a failed capture must not prevent a later remove$$.
+        this.releasePendingChildren();
+    }
+
+    releasePendingChildren() {
+        const runtime = this.tmodel.particleRuntime;
+        if (this.failed && runtime && !runtime.disposed && this.tmodel.particleRenderer === this) {
+            runtime.markPendingRenderReady();
+        }
     }
 
     async init() {
+        if (this.disposed) {
+            return false;
+        }
+        if (this.sharedGpuOwner && this.device && this.pipeline && this.bindGroup) {
+            return true;
+        }
         if (this.device && this.context && this.pipeline && this.bindGroup) {
             return this.mountCanvasLayer();
         }
-
         if (!this.tmodel.hasDom()) {
             return false;
         }
+        if (!TUtil.webGpuAvailable || TUtil.webGpuDeviceFailed) {
+            this.stopPresentation();
+            return false;
+        }
+        this.initializationPromise ??= this.initializeWithSharedOwner().catch(error => {
+            if (!this.disposed) {
+                // Leave healthy canvases alone if only this layer failed.
+                // Avoid a fresh failed allocation for every new effect.
+                if (TUtil.webGpuAvailable) {
+                    TUtil.webGpuDeviceFailed = true;
+                    TUtil.webGpuAvailable = false;
+                    console.warn('TargetJS: GPU layer initialization failed. New models will use DOM until reload.', error);
+                }
+                this.stopPresentation();
+            }
+        });
+        await this.initializationPromise;
+        return !!(!this.disposed && this.device && (this.context || this.sharedGpuOwner) && this.pipeline && this.bindGroup);
+    }
 
-        if (!this.initializationPromise) {
-            this.initializationPromise = this.initialize().catch(error => {
-                this.initializationPromise = undefined;
-                throw error;
-            });
+    // This is a rendering-only connection. Each ParticleTModel retains its own
+    // TargetManager/ParticleRuntime, particle buffers, explode texture and callbacks.
+    findSharedGpuOwner() {
+        const source = this.tmodel.$dom?.element;
+        if (!source || this.tmodel.gpuSurfaceModels?.size) {
+            return undefined;
         }
 
-        await this.initializationPromise;
+        let node = this.tmodel;
+        while (node?.parent) {
+            const parent = node.parent;
+            const renderer = parent.particleRenderer;
+            if (renderer && renderer !== this && parent.targets?.renderer === 'gpu') {
+                const rootRenderer = renderer.sharedGpuOwner ?? renderer;
+                return this.canShareWith(rootRenderer) ? rootRenderer : undefined;
+            }
+            node = parent;
+        }
+        return undefined;
+    }
 
-        return !!(this.device && this.context && this.pipeline && this.bindGroup);
+    canShareWith(owner) {
+        const root = owner.tmodel.$dom?.element;
+        const element = this.tmodel.$dom?.element;
+        if (!root?.contains?.(element) || !owner.tmodel.hasDom?.()) {
+            return false;
+        }
+
+        // DOM transforms, clipping and independent stacking contexts cannot be
+        // flattened into a root canvas without changing their visual geometry.
+        const unsupported = ['perspective', 'rotateX', 'rotateY', 'rotateZ', 'z', 'transformStyle', 'clipPath', 'maskImage',
+            'filter', 'backdropFilter', 'mixBlendMode', 'transformOrigin'];
+        if (unsupported.some(key => owner.tmodel.targets?.[key] !== undefined)) {
+            return false;
+        }
+
+        let node = this.tmodel;
+        while (node && node !== owner.tmodel) {
+            if (unsupported.some(key => node.targets?.[key] !== undefined)) {
+                return false;
+            }
+            if (node.targets?.rotate !== undefined || node.targets?.scale !== undefined || node.targets?.opacity !== undefined) {
+                return false;
+            }
+            if (['hidden', 'clip', 'auto', 'scroll'].includes(node.val?.('overflow')) ||
+                    ['hidden', 'clip', 'auto', 'scroll'].includes(node.val?.('overflowX')) ||
+                    ['hidden', 'clip', 'auto', 'scroll'].includes(node.val?.('overflowY')) || node.managesOwnScroll?.()) {
+                return false;
+            }
+            if (node !== this.tmodel && node.val?.('zIndex') !== undefined) {
+                return false;
+            }
+            node = node.parent;
+        }
+        if (node !== owner.tmodel) {
+            return false;
+        }
+
+        // Identical z-index DOM siblings require document-order handling. Keep
+        // those cases on a separate canvas rather than guessing the ordering.
+        const z = Number(this.tmodel.val?.('zIndex') ?? 0);
+        const ownRoot = this.getDirectRootChildElement(root, element);
+        const sharedRoots = new Set([...owner.sharedGpuMembers ?? []].map(member =>
+            this.getDirectRootChildElement(root, member.tmodel.$dom?.element)));
+        for (const sibling of root.children ?? []) {
+            if (sibling === ownRoot || sharedRoots.has(sibling) || sibling === owner.canvasLayer ||
+                    sibling.hasAttribute?.('data-targetjs-gpu-shared-layer') || sibling.hasAttribute?.('data-tj-slot')) {
+                continue;
+            }
+            const computedZ = window.getComputedStyle?.(sibling)?.zIndex ?? sibling.style?.zIndex;
+            const siblingZ = computedZ === 'auto' ? 0 : Number(computedZ);
+            if (Number.isFinite(siblingZ) && Number.isFinite(z) && siblingZ === z) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    getDirectRootChildElement(root, element) {
+        while (element?.parentElement && element.parentElement !== root) {
+            element = element.parentElement;
+        }
+        return element;
+    }
+
+    async initializeWithSharedOwner() {
+        const owner = this.findSharedGpuOwner();
+        if (owner && await owner.init()) {
+            if (this.disposed) {
+                return;
+            }
+            if (owner.disposed || !owner.device || !owner.group) {
+                this.stopPresentation();
+                return;
+            }
+            this.joinDeviceGroup(owner.group);
+            this.sharedGpuOwner = owner;
+            this.device = owner.device;
+            this.pipeline = owner.pipeline;
+            this.format = owner.format;
+            // Decoded image resources can be reused. Explosion textures remain
+            // per-instance, preventing overlapping bursts from overwriting each other.
+            this.imageTextureCache = owner.imageTextureCache;
+            this.ownsImageTextureCache = false;
+            this.createUniformBuffer();
+            this.createExplodeResources();
+            this.createBindGroup();
+            owner.registerSharedGpuMember(this);
+            return;
+        }
+        await this.initialize();
     }
 
     async initialize() {
-        if (!TUtil.webGpuAvailable) {
-            throw new Error("WebGPU is not available.");
+        if (this.disposed) {
+            return;
+        }
+        if (!TUtil.webGpuAvailable || TUtil.webGpuDeviceFailed) {
+            this.stopPresentation();
+            return;
         }
 
+        const group = ParticleRenderer.deviceGroup ??= { clients: new Set(), pipelines: new Map() };
+        this.joinDeviceGroup(group);
+        const device = await (group.ready ??= ParticleRenderer.openDevice(group));
+        if (this.disposed || !device || this.group !== group) {
+            return;
+        }
+        if (!this.tmodel.hasDom()) {
+            this.releaseDevice();
+            this.initializationPromise = undefined;
+            return;
+        }
+        this.device = device;
         this.createCanvas();
-
-        const adapter = await navigator.gpu.requestAdapter();
-
-        if (!adapter) {
-            throw new Error("Unable to obtain a WebGPU adapter.");
-        }
-
-        this.device = await adapter.requestDevice();
         this.context = this.canvas.getContext("webgpu");
 
         if (!this.context) {
@@ -101,7 +349,13 @@ class ParticleRenderer {
 
         this.createUniformBuffer();
         this.createExplodeResources();
-        this.createPipeline();
+        this.pipeline = group.pipelines.get(this.format);
+        if (this.pipeline) {
+            this.createBindGroup();
+        } else {
+            this.createPipeline();
+            group.pipelines.set(this.format, this.pipeline);
+        }
     }
 
     createCanvas() {
@@ -139,14 +393,11 @@ class ParticleRenderer {
         });
 
         this.canvasLayer.appendChild(this.canvas);
+        this.onScroll = () => this.tmodel.requestParticleRender();
 
         if (!this.mountCanvasLayer()) {
             throw new Error("Unable to mount GPU child layer.");
         }
-
-        this.onScroll = () => this.tmodel.requestParticleRender();
-
-        this.updateScrollElements();
     }
 
     createUniformBuffer() {
@@ -423,8 +674,8 @@ class ParticleRenderer {
         this.createBindGroup();
     }
     
-    createBindGroup() {
-        this.bindGroup = this.device.createBindGroup({
+    createBindGroup(texture = this.explodeTexture) {
+        const bindGroup = this.device.createBindGroup({
             layout: this.pipeline.getBindGroupLayout(0),
 
             entries: [
@@ -440,10 +691,150 @@ class ParticleRenderer {
                 },
                 {
                     binding: 2,
-                    resource: this.explodeTexture.createView()
+                    resource: texture.createView()
                 }
             ]
         });
+        if (texture === this.explodeTexture) {
+            this.bindGroup = bindGroup;
+        }
+        return bindGroup;
+    }
+
+    static getBackgroundImageUrl(value) {
+        if (typeof value !== 'string') {
+            return;
+        }
+        const match = /^url\(\s*(?:["'](.*)["']|([^)]*))\s*\)$/i.exec(value.trim());
+        return (match?.[1] ?? match?.[2])?.trim() || undefined;
+    }
+
+    // Load decoded DOM images into real GPU textures. A failed CORS/upload
+    // falls back to DOM background painting, never a blank GPU rectangle.
+    getImageTexture(url) {
+        if (!url || !this.device) {
+            return;
+        }
+        let entry = this.imageTextureCache.get(url);
+        if (entry) {
+            return entry;
+        }
+        entry = { url, status: 'loading' };
+        this.imageTextureCache.set(url, entry);
+        entry.promise = (async () => {
+            if (typeof Image === 'undefined') {
+                throw new Error('Image loading unavailable');
+            }
+            const image = new Image();
+            image.crossOrigin = 'anonymous';
+            image.src = url;
+            await image.decode();
+            if (!image.naturalWidth || !image.naturalHeight) {
+                throw new Error('Empty GPU image');
+            }
+            if (this.disposed || this.imageTextureCache.get(url) !== entry) {
+                return;
+            }
+            const texture = this.device.createTexture({
+                size: { width: image.naturalWidth, height: image.naturalHeight },
+                format: 'rgba8unorm',
+                usage: globalThis.GPUTextureUsage.TEXTURE_BINDING |
+                    globalThis.GPUTextureUsage.COPY_DST |
+                    globalThis.GPUTextureUsage.RENDER_ATTACHMENT
+            });
+            try {
+                this.device.queue.copyExternalImageToTexture(
+                    { source: image }, { texture },
+                    { width: image.naturalWidth, height: image.naturalHeight }
+                );
+                entry.texture = texture;
+                entry.bindGroup = this.createBindGroup(texture);
+                entry.image = image;
+                entry.width = image.naturalWidth;
+                entry.height = image.naturalHeight;
+                entry.status = 'ready';
+            } catch (error) {
+                texture.destroy();
+                throw error;
+            }
+        })().catch(error => {
+            entry.status = 'error';
+            entry.error = error;
+        }).finally(() => {
+            if (this.imageTextureCache.get(url) === entry) {
+                this.tmodel.requestParticleRender?.();
+            }
+        });
+        return entry;
+    }
+
+    static imageUv(entry, width, height, backgroundSize, backgroundPosition) {
+        let u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        if (backgroundSize === 'cover' && entry.width && entry.height && width && height) {
+            const imageAspect = entry.width / entry.height;
+            const targetAspect = width / height;
+            const values = String(backgroundPosition || '0% 0%').trim().toLowerCase().split(/\s+/);
+            const proportion = (value, defaultValue) => {
+                if (!value) {
+                    return defaultValue;
+                }
+                if (value === 'center') {
+                    return .5;
+                }
+                if (value === 'right' || value === 'bottom') {
+                    return 1;
+                }
+                if (value === 'left' || value === 'top') {
+                    return 0;
+                }
+                return value.endsWith('%') ? Math.max(0, Math.min(1, parseFloat(value) / 100)) : defaultValue;
+            };
+            const px = proportion(values[0], 0);
+            const py = proportion(values[1] ?? (values.length === 1 && values[0] === 'center' ? 'center' : undefined), 0);
+            if (imageAspect > targetAspect) {
+                const ratio = targetAspect / imageAspect;
+                u0 = (1 - ratio) * px;
+                u1 = u0 + ratio;
+            } else {
+                const ratio = imageAspect / targetAspect;
+                v0 = (1 - ratio) * py;
+                v1 = v0 + ratio;
+            }
+        }
+        return { u0, v0, u1, v1 };
+    }
+
+    // Capture a GPU-painted TModel image at the same dimensions and cover crop
+    // used by the shader. Returns a canvas for the existing explosion uploader.
+    async captureTModelSurface(model, width, height) {
+        const url = ParticleRenderer.getBackgroundImageUrl(model?.val?.('backgroundImage'));
+        if (!url) {
+            return;
+        }
+        const entry = this.getImageTexture(url);
+        await entry?.promise;
+        if (entry?.status !== 'ready') {
+            return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width));
+        canvas.height = Math.max(1, Math.round(height));
+        const context = canvas.getContext('2d');
+        if (!context) {
+            return;
+        }
+        const color = model.val('backgroundColor') ?? model.val('background');
+        if (color) {
+            context.fillStyle = color;
+            context.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        const uv = ParticleRenderer.imageUv(entry, width, height,
+            model.val('backgroundSize') ?? 'auto', model.val('backgroundPosition'));
+        context.drawImage(entry.image,
+            uv.u0 * entry.width, uv.v0 * entry.height,
+            (uv.u1 - uv.u0) * entry.width, (uv.v1 - uv.v0) * entry.height,
+            0, 0, canvas.width, canvas.height);
+        return { canvas };
     }
     
     createExplodeSourceCanvas(source) {
@@ -485,7 +876,7 @@ class ParticleRenderer {
 
         const initialized = await this.init();
 
-        if (!initialized) {
+        if (!initialized || this.disposed) {
             return false;
         }
 
@@ -661,9 +1052,13 @@ class ParticleRenderer {
         for (let i = 0; i < children.length; i++) {
             const child = children[i];
             const values = child.actualValues;
-            const { x, y } = this.getParticlePosition(child, values);
-
-            this.writeParticleData(particleData, i * 21, values, undefined, x, y);
+            if (child.parent?.gpuOwner !== this.tmodel) {
+                const { x, y } = this.getParticlePosition(child, values);
+                this.writeParticleData(particleData, i * 21, values, undefined, x, y);
+            } else {
+                const composed = this.getComposedParticleValues(child, values);
+                this.writeParticleData(particleData, i * 21, composed, undefined, composed.x, composed.y);
+            }
         }
 
         return particleData;
@@ -671,15 +1066,197 @@ class ParticleRenderer {
 
     createParticleData(values, targetSteps) {
         const particleData = new Float32Array(values.length * 21);
+        const order = this.tmodel.getGpuDrawOrder?.() ?? values.map((_, i) => i);
 
-        for (let i = 0; i < values.length; i++) {
-            const child = this.tmodel.childHandles[i];
-            const { x, y } = this.getParticlePosition(child, values[i]);
-
-            this.writeParticleData(particleData, i * 21, values[i], targetSteps?.[i], x, y);
+        for (let drawIndex = 0; drawIndex < values.length; drawIndex++) {
+            const runtimeIndex = order[drawIndex];
+            const child = this.tmodel.childHandles[runtimeIndex];
+            if (child.parent?.gpuOwner !== this.tmodel) {
+                const raw = values[runtimeIndex];
+                const { x, y } = this.getParticlePosition(child, raw);
+                this.writeParticleData(particleData, drawIndex * 21, raw, targetSteps?.[runtimeIndex], x, y);
+            } else {
+                const composed = this.getComposedParticleValues(child, values[runtimeIndex]);
+                this.writeParticleData(particleData, drawIndex * 21, composed,
+                    targetSteps?.[runtimeIndex], composed.x, composed.y);
+            }
         }
 
         return particleData;
+    }
+
+    // Real TModels keep their DOM nodes for text, native controls and events.
+    // GPU paints rectangles and decoded image textures while DOM preserves
+    // text, controls and layout. Upgrade Stage 3's CSS rule on hot reload too.
+    static ensureSurfaceStyles() {
+        if (typeof document === 'undefined') {
+            return;
+        }
+        let style = document.getElementById('targetjs-gpu-tmodel-surface-style');
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'targetjs-gpu-tmodel-surface-style';
+            (document.head || document.documentElement).appendChild(style);
+        }
+        const wanted = '[data-targetjs-gpu-surface="1"] { background-color: transparent !important; }' +
+            '[data-targetjs-gpu-image="1"] { background-image: none !important; }';
+        if (style.textContent !== wanted) {
+            style.textContent = wanted;
+        }
+    }
+
+    observeTModelSurfaces() {
+        const root = this.tmodel.$dom?.element;
+        if (!root || !this.tmodel.gpuSurfaceModels?.size || this.surfaceObserverRoot === root) {
+            return;
+        }
+        this.surfaceMutationObserver?.disconnect();
+        this.surfaceResizeObserver?.disconnect();
+        if (this.surfaceObserverRoot && this.surfaceScrollListener) {
+            this.surfaceObserverRoot.removeEventListener('scroll', this.surfaceScrollListener, true);
+        }
+        this.surfaceObserverRoot = root;
+        this.surfaceResizeObserved = new WeakSet();
+        this.surfaceScrollListener = () => this.tmodel.requestParticleRender();
+        // Scroll events don't bubble, but capture handles nested scroll containers.
+        root.addEventListener('scroll', this.surfaceScrollListener, { capture: true, passive: true });
+
+        if (typeof MutationObserver !== 'undefined') {
+            this.surfaceMutationObserver = new MutationObserver(mutations => {
+                if (mutations.some(m => !this.canvasLayer?.contains(m.target) &&
+                        !m.target.closest?.('[data-targetjs-gpu-shared-layer]'))) {
+                    this.tmodel.requestParticleRender();
+                }
+            });
+            this.surfaceMutationObserver.observe(root, {
+                subtree: true, childList: true, attributes: true,
+                attributeFilter: ['style', 'class', 'hidden']
+            });
+        }
+        if (typeof ResizeObserver !== 'undefined') {
+            this.surfaceResizeObserver = new ResizeObserver(() =>
+                this.tmodel.requestParticleRender());
+            this.surfaceResizeObserver.observe(root);
+            this.surfaceResizeObserved.add(root);
+        }
+    }
+
+    syncTModelSurfaces() {
+        const models = this.tmodel.gpuSurfaceModels;
+        if (!models?.size || !this.canvas || !this.device) {
+            this.surfaceParticleCount = 0;
+            this.surfaceTextureEntries = [];
+            return;
+        }
+        ParticleRenderer.ensureSurfaceStyles();
+        this.observeTModelSurfaces();
+
+        const canvasRect = this.canvas.getBoundingClientRect();
+        const parts = [];
+        const currentlyPainted = new Set();
+        for (const model of [...models]) {
+            if (model.exists?.() === false) {
+                this.tmodel.unregisterTModelSurface(model);
+                continue;
+            }
+            const element = model.$dom?.element;
+            if (!element?.isConnected || !element.getBoundingClientRect) {
+                continue;
+            }
+            const backgroundColor = model.val('backgroundColor') ?? model.val('background');
+            const image = model.val('backgroundImage');
+            const imageUrl = ParticleRenderer.getBackgroundImageUrl(image);
+            const imageSize = model.val('backgroundSize') ?? 'auto';
+            const imagePosition = model.val('backgroundPosition');
+            // Keep native DOM painting for unsupported CSS gradients, layered
+            // images, repeats, and images still being loaded.
+            const backgroundIsSolid = typeof backgroundColor === 'string' &&
+                backgroundColor !== '' && backgroundColor !== 'transparent' &&
+                !backgroundColor.includes('gradient(') &&
+                !backgroundColor.includes('url(');
+            const supportedImage = imageUrl && (imageSize === 'cover' ||
+                imageSize === '100% 100%');
+            const texture = supportedImage ? this.getImageTexture(imageUrl) : undefined;
+            const drawImage = supportedImage && texture?.status === 'ready';
+            if ((!backgroundIsSolid && !drawImage) ||
+                    (image && image !== 'none' && !drawImage)) {
+                continue;
+            }
+            const rect = element.getBoundingClientRect();
+            if (!(rect.width > 0 && rect.height > 0)) {
+                continue;
+            }
+            const style = window.getComputedStyle?.(element);
+            let opacity = Math.max(0, Math.min(1,
+                this.toNumber(style?.opacity, model.val('opacity') ?? 1)));
+            // The GPU surface is painted on the owner's canvas, so it doesn't
+            // automatically inherit opacity from intermediate DOM containers.
+            const gpuRoot = this.tmodel.$dom?.element;
+            for (let ancestor = element.parentElement;
+                    ancestor && ancestor !== gpuRoot;
+                    ancestor = ancestor.parentElement) {
+                opacity *= Math.max(0, Math.min(1,
+                    this.toNumber(window.getComputedStyle?.(ancestor)?.opacity, 1)));
+            }
+            const baseWidth = Number(model.getWidth?.()) || rect.width;
+            const baseHeight = Number(model.getHeight?.()) || rect.height;
+            const scaleX = rect.width / baseWidth;
+            const scaleY = rect.height / baseHeight;
+            const radius = this.toNumber(model.val('borderRadius'), 0) *
+                Math.min(Math.abs(scaleX), Math.abs(scaleY));
+            parts.push({
+                texture: drawImage ? texture : undefined,
+                uv: drawImage ? ParticleRenderer.imageUv(texture, rect.width, rect.height,
+                    imageSize, imagePosition) : undefined,
+                x: rect.left - canvasRect.left + this.canvasX,
+                y: rect.top - canvasRect.top + this.canvasY,
+                width: rect.width,
+                height: rect.height,
+                borderRadius: radius,
+                backgroundColor,
+                opacity,
+                scale: 1,
+                rotate: 0
+            });
+            currentlyPainted.add(element);
+            if (element.getAttribute('data-targetjs-gpu-surface') !== '1') {
+                element.setAttribute('data-targetjs-gpu-surface', '1');
+            }
+            if (drawImage) {
+                element.setAttribute('data-targetjs-gpu-image', '1');
+            } else {
+                element.removeAttribute?.('data-targetjs-gpu-image');
+            }
+            if (this.surfaceResizeObserver && !this.surfaceResizeObserved.has(element)) {
+                this.surfaceResizeObserver.observe(element);
+                this.surfaceResizeObserved.add(element);
+            }
+        }
+        for (const element of this.surfacePaintedElements) {
+            if (!currentlyPainted.has(element)) {
+                element.removeAttribute?.('data-targetjs-gpu-surface');
+                element.removeAttribute?.('data-targetjs-gpu-image');
+            }
+        }
+        this.surfacePaintedElements = currentlyPainted;
+        this.surfaceParticleCount = parts.length;
+        this.surfaceTextureEntries = parts.map(p => p.texture);
+        const data = new Float32Array(parts.length * 21);
+        for (let i = 0; i < parts.length; i++) {
+            const v = parts[i];
+            this.writeParticleData(data, i * 21, v, undefined, v.x, v.y);
+        }
+        this.surfaceParticleBuffer = this.uploadParticleBuffer(this.surfaceParticleBuffer, data);
+        const fragments = new Float32Array(parts.length * 4);
+        for (let i = 0; i < parts.length; i++) {
+            const uv = parts[i].uv;
+            fragments[i * 4] = uv?.u0 ?? 0;
+            fragments[i * 4 + 1] = uv?.v0 ?? 0;
+            fragments[i * 4 + 2] = uv?.u1 ?? 0;
+            // Positive fourth coordinate signals textured draw to WGSL.
+            fragments[i * 4 + 3] = uv?.v1 ?? -1;
+        }
+        this.surfaceFragmentBuffer = this.uploadParticleBuffer(this.surfaceFragmentBuffer, fragments);
     }
 
     uploadParticleBuffer(buffer, particleData) {
@@ -704,10 +1281,16 @@ class ParticleRenderer {
 
     async setParticles(children) {
         children = Array.isArray(children) ? children : [children];
+        if (children === this.tmodel.childHandles ||
+            (children.length === this.tmodel.childHandles.length &&
+                children.every((child, index) => child === this.tmodel.childHandles[index]))) {
+            children = this.tmodel.getGpuDrawOrder().map(index => this.tmodel.childHandles[index]);
+        }
 
         const initialized = await this.init();
 
-        if (!initialized) {
+        if (!initialized || this.disposed) {
+            this.releasePendingChildren();
             return false;
         }
 
@@ -731,11 +1314,19 @@ class ParticleRenderer {
     }
 
     async updateParticles(children) {
+        if (this.disposed) {
+            return false;
+        }
         children = Array.isArray(children) ? children : [children];
+        if (children === this.tmodel.childHandles ||
+            (children.length === this.tmodel.childHandles.length &&
+                children.every((child, index) => child === this.tmodel.childHandles[index]))) {
+            children = this.tmodel.getGpuDrawOrder().map(index => this.tmodel.childHandles[index]);
+        }
 
         const initialized = await this.init();
 
-        if (!initialized) {
+        if (!initialized || this.disposed) {
             return false;
         }
 
@@ -768,7 +1359,7 @@ class ParticleRenderer {
 
         const initialized = await this.init();
 
-        if (!initialized || generation !== this.tmodel.childGeneration) {
+        if (!initialized || this.disposed || generation !== this.tmodel.childGeneration) {
             return false;
         }
 
@@ -779,7 +1370,8 @@ class ParticleRenderer {
         }
 
         if (this.particleCount !== currentChildren.length || !this.particleBuffer) {
-            const currentParticleData = this.createChildData(currentChildren);
+            const orderedCurrent = this.tmodel.getGpuDrawOrder().map(index => currentChildren[index]);
+            const currentParticleData = this.createChildData(orderedCurrent);
 
             this.particleCount = currentChildren.length;
             this.currentParticleData = currentParticleData;
@@ -819,19 +1411,41 @@ class ParticleRenderer {
         return Math.max(1, Number(this.tmodel.getHeight()) || 1);
     }
 
+    // A canvas inside a clipped container already has a fixed visible area.
+    // Expanding/repositioning it as GPU particles move outside that area is
+    // unnecessary and can make the entire particle scene appear to shift.
+    // Explosions usually escape the source rectangle. An explicit clip
+    // on a dedicated effects layer keeps the backing texture a fixed size.
+    hasFixedCanvasViewport() {
+        if (this.externalCanvasHost) {
+            return this.tmodel.val?.('overflow') === 'clip';
+        }
+
+        const overflow = this.tmodel.val?.('overflow');
+        const mode = this.tmodel.getContainerOverflowMode?.();
+
+        return overflow === 'hidden' || overflow === 'clip' ||
+            mode === 'hidden' || mode === 'clip';
+    }
+
     getParticleBounds() {
         const modelWidth = this.getRenderWidth();
         const modelHeight = this.getRenderHeight();
         const viewport = this.tmodel.managesOwnScroll();
+        const fixedViewport = viewport || this.hasFixedCanvasViewport();
         const bounds = this.canvasBounds;
 
-        if (!this.boundsDirty && bounds?.modelWidth === modelWidth && bounds?.modelHeight === modelHeight && bounds?.viewport === viewport) {
+        if (!this.boundsDirty && bounds?.modelWidth === modelWidth &&
+                bounds?.modelHeight === modelHeight && bounds?.viewport === viewport &&
+                bounds?.fixedViewport === fixedViewport) {
             return bounds;
         }
 
-        const calculated = viewport ? { x: 0, y: 0, width: modelWidth, height: modelHeight } : this.calculateParticleBounds();
+        const calculated = fixedViewport
+            ? { x: 0, y: 0, width: modelWidth, height: modelHeight }
+            : this.calculateParticleBounds();
 
-        this.canvasBounds = { ...calculated, modelWidth, modelHeight, viewport };
+        this.canvasBounds = { ...calculated, modelWidth, modelHeight, viewport, fixedViewport };
         this.boundsDirty = false;
 
         return this.canvasBounds;
@@ -846,31 +1460,48 @@ class ParticleRenderer {
         const target = this.targetParticleData ?? current;
         const stride = 21;
         const count = Math.min(this.particleCount, (current?.length ?? 0) / stride);
-        const safety = 2;
-
         for (let i = 0; i < count; i++) {
             const j = i * stride;
             const a = current;
             const b = target && target.length >= j + stride ? target : current;
 
-            const minX = Math.min(a[j], b[j]);
-            const maxX = Math.max(a[j], b[j]);
-            const minY = Math.min(a[j + 1], b[j + 1]);
-            const maxY = Math.max(a[j + 1], b[j + 1]);
-            const minWidth = Math.min(a[j + 2], b[j + 2]);
-            const maxWidth = Math.max(a[j + 2], b[j + 2]);
-            const minHeight = Math.min(a[j + 3], b[j + 3]);
-            const maxHeight = Math.max(a[j + 3], b[j + 3]);
-            const maxScale = Math.max(Math.abs(a[j + 18]), Math.abs(b[j + 18]));
-            const radius = Math.hypot(
-                Math.max(Math.abs(a[j + 2]), Math.abs(b[j + 2])),
-                Math.max(Math.abs(a[j + 3]), Math.abs(b[j + 3]))
-            ) * maxScale * 0.5 + safety;
+            const width = Math.max(Math.abs(a[j + 2]), Math.abs(b[j + 2]));
+            const height = Math.max(Math.abs(a[j + 3]), Math.abs(b[j + 3]));
+            const scale = Math.max(Math.abs(a[j + 18]), Math.abs(b[j + 18]));
+            const angleA = a[j + 9];
+            const angleB = b[j + 9];
+            let halfX;
+            let halfY;
 
-            left = Math.min(left, minX + minWidth / 2 - radius);
-            right = Math.max(right, maxX + maxWidth / 2 + radius);
-            top = Math.min(top, minY + minHeight / 2 - radius);
-            bottom = Math.max(bottom, maxY + maxHeight / 2 + radius);
+            if (angleA === angleB) {
+                // A fixed rotation has a tight axis-aligned bounding box.
+                // The old circumscribed circle made even unrotated cards
+                // extend beyond their actual edges, causing horizontal scroll.
+                const radians = angleA * Math.PI / 180;
+                const cos = Math.abs(Math.cos(radians));
+                const sin = Math.abs(Math.sin(radians));
+                // Avoid roundoff at axis-aligned angles (e.g. 90deg).
+                const c = cos < 1e-10 ? 0 : cos > 1 - 1e-10 ? 1 : cos;
+                const s = sin < 1e-10 ? 0 : sin > 1 - 1e-10 ? 1 : sin;
+                halfX = (width * c + height * s) * scale * 0.5;
+                halfY = (width * s + height * c) * scale * 0.5;
+            } else {
+                // Rotation transitions can pass through wider intermediate
+                // orientations, so retain the conservative circular bound.
+                const radius = Math.hypot(width, height) * scale * 0.5;
+                halfX = radius;
+                halfY = radius;
+            }
+
+            const centerXA = a[j] + a[j + 2] * 0.5;
+            const centerXB = b[j] + b[j + 2] * 0.5;
+            const centerYA = a[j + 1] + a[j + 3] * 0.5;
+            const centerYB = b[j + 1] + b[j + 3] * 0.5;
+
+            left = Math.min(left, Math.min(centerXA, centerXB) - halfX);
+            right = Math.max(right, Math.max(centerXA, centerXB) + halfX);
+            top = Math.min(top, Math.min(centerYA, centerYB) - halfY);
+            bottom = Math.max(bottom, Math.max(centerYA, centerYB) + halfY);
         }
 
         const x = Math.floor(left);
@@ -1009,24 +1640,311 @@ class ParticleRenderer {
         return changed;
     }
     
-    getParticlePosition(child, values = child?.actualValues) {
-        return {
-            x: child.allTargetMap.x ? values.x : child.x,
-            y: child.allTargetMap.y ? values.y : child.y
+    // A logical group uses CSS-style transform origins in its own local space.
+    // Accept percentages and pixel coordinates, including "120px 80px".
+    getGpuGroupTransformOrigin(group, width, height) {
+        const raw = group.val('transformOrigin');
+        if (raw === undefined || raw === null || raw === '') {
+            return [width / 2, height / 2];
+        }
+
+        const tokens = Array.isArray(raw) ? raw : String(raw).trim().split(/\s+/);
+        const parse = (token, size, fallback) => {
+            if (token === null) {
+                return fallback;
+            }
+            if (token === 'center') {
+                return size / 2;
+            }
+            if (token === 'left' || token === 'top') {
+                return 0;
+            }
+            if (token === 'right' || token === 'bottom') {
+                return size;
+            }
+            const number = parseFloat(token);
+            if (!Number.isFinite(number)) {
+                return fallback;
+            }
+            return typeof token === 'string' && token.trim().endsWith('%')
+                ? size * number / 100 : number;
         };
+
+        if (tokens.length === 1 && (tokens[0] === 'top' || tokens[0] === 'bottom')) {
+            return [width / 2, parse(tokens[0], height, height / 2)];
+        }
+        if ((tokens[0] === 'top' || tokens[0] === 'bottom') && (tokens[1] === 'left' || tokens[1] === 'right')) {
+            return [parse(tokens[1], width, width / 2),
+                parse(tokens[0], height, height / 2)];
+        }
+        return [parse(tokens[0], width, width / 2),
+            parse(tokens[1], height, height / 2)];
     }
 
-    updateUniforms() {
-        const bounds = this.canvasBounds ?? this.getParticleBounds();
+    // Resolve parent-local GPU positions without allocating a canvas per group.
+    // The flat childHandles order is the paint/layer order.
+    getComposedParticleValues(child, values = child?.actualValues) {
+        if (!child) {
+            return {};
+        }
+        values ||= {};
+        const width = Number(values.width ?? child.getWidth()) || 0;
+        const height = Number(values.height ?? child.getHeight()) || 0;
+        // GPU hierarchy positions are local target values, not Viewport layout x/y.
+        // getX()/getY() and transformOrigin must use the same coordinate space.
+        let centerX = (Number(values.x ?? child.x) || 0) + width / 2;
+        let centerY = (Number(values.y ?? child.y) || 0) + height / 2;
+        let rotate = Number(values.rotate ?? 0) || 0;
+        let scale = Number(values.scale ?? 1) || 1;
+        let opacity = Number(values.opacity ?? 1);
+        let visible = values.isVisible !== false;
+        let parent = child.parent;
 
-        this.device.queue.writeBuffer(
-            this.uniformBuffer,
-            0,
-            new Float32Array([
-                bounds.width, bounds.height, this.canvasX, this.canvasY,
-                this.transitionStep, this.transitionActive ? 1 : 0, 0, 0
-            ])
-        );
+        while (parent?.gpuOwner === this.tmodel) {
+            const groupWidth = Number(parent.getWidth()) || 0;
+            const groupHeight = Number(parent.getHeight()) || 0;
+            const pScale = Number(parent.val('scale') ?? 1);
+            const pRotate = Number(parent.val('rotate') ?? 0) || 0;
+            const [originX, originY] = this.getGpuGroupTransformOrigin(parent, groupWidth, groupHeight);
+            const angle = pRotate * Math.PI / 180;
+            const dx = (centerX - originX) * pScale;
+            const dy = (centerY - originY) * pScale;
+            centerX = (Number(parent.getX()) || 0) + originX +
+                dx * Math.cos(angle) - dy * Math.sin(angle);
+            centerY = (Number(parent.getY()) || 0) + originY +
+                dx * Math.sin(angle) + dy * Math.cos(angle);
+            rotate += pRotate;
+            scale *= pScale;
+            opacity *= Number(parent.val('opacity') ?? 1);
+            visible = visible && parent.val('isVisible') !== false;
+            parent = parent.parent;
+        }
+
+        return { ...values, x: centerX - width / 2, y: centerY - height / 2,
+            rotate, scale, opacity, isVisible: visible };
+    }
+
+    getParticlePosition(child, values = child?.actualValues) {
+        if (child?.parent?.gpuOwner !== this.tmodel) {
+            return {
+                x: child.allTargetMap.x ? values.x : child.x,
+                y: child.allTargetMap.y ? values.y : child.y
+            };
+        }
+        const composed = this.getComposedParticleValues(child, values);
+        return { x: composed.x, y: composed.y };
+    }
+
+    // One GPU device and pipeline; independent children submit their draw data
+    // into the owner's canvas layers without creating their own GPU contexts.
+    registerSharedGpuMember(member) {
+        (this.sharedGpuMembers ??= new Set()).add(member);
+        this.requestSharedGpuFrame();
+    }
+
+    unregisterSharedGpuMember(member) {
+        if (!this.sharedGpuMembers?.delete(member)) {
+            return;
+        }
+        member.sharedGpuOwner = undefined;
+        member.canvas = undefined;
+        for (const [key, layer] of this.sharedGpuLayers ?? []) {
+            layer.members.delete(member);
+            if (!layer.members.size) {
+                layer.context?.unconfigure();
+                layer.holder?.remove();
+                this.sharedGpuLayers.delete(key);
+            }
+        }
+        this.requestSharedGpuFrame();
+    }
+
+    requestSharedGpuFrame() {
+        if (this.sharedGpuFrame !== undefined || !this.device || !this.context) {
+            return;
+        }
+        this.sharedGpuFrame = requestAnimationFrame(() => {
+            this.sharedGpuFrame = undefined;
+            if (this.device && this.context) {
+                this.render();
+            }
+        });
+    }
+
+    getSharedGpuStackingBand(member) {
+        const root = this.tmodel.$dom?.element;
+        const z = Number(member.tmodel.val?.('zIndex') ?? 0);
+        const siblings = new Set([...this.sharedGpuMembers].map(item => item.getDirectRootChildElement(root, item.tmodel.$dom?.element)));
+        let below = -Infinity;
+        let above = Infinity;
+        for (const sibling of root.children ?? []) {
+            if (siblings.has(sibling) || sibling === this.canvasLayer || sibling.hasAttribute?.('data-targetjs-gpu-shared-layer') ||
+                    sibling.hasAttribute?.('data-tj-slot')) {
+                continue;
+            }
+            const computedZ = window.getComputedStyle?.(sibling)?.zIndex ?? sibling.style?.zIndex;
+            const siblingZ = computedZ === 'auto' ? 0 : Number(computedZ);
+            if (!Number.isFinite(siblingZ)) {
+                continue;
+            }
+            if (siblingZ < z) {
+                below = Math.max(below, siblingZ);
+            } else if (siblingZ > z) {
+                above = Math.min(above, siblingZ);
+            }
+        }
+        // The root canvas is the bottom GPU band. Use it whenever no DOM
+        // stacking boundary separates this child from that canvas.
+        if (below < 0 && z >= 0 && (above === Infinity || z < above)) {
+            return { key: 'base', zIndex: 0 };
+        }
+        return { key: `${below}:${above}`, zIndex: Number.isFinite(z) ? z : 1 };
+    }
+
+    createSharedGpuLayer(key, zIndex) {
+        const root = this.tmodel.$dom.element;
+        const holder = document.createElement('div');
+        const canvas = document.createElement('canvas');
+        holder.setAttribute('data-targetjs-gpu-shared-layer', key);
+        canvas.setAttribute('data-targetjs-gpu-children', 'true');
+        Object.assign(holder.style, {
+            position: 'absolute', left: '0px', top: '0px', width: '100%', height: '100%', pointerEvents: 'none', zIndex: String(zIndex)
+        });
+        Object.assign(canvas.style, { position: 'absolute', left: '0px', top: '0px', pointerEvents: 'none', display: 'block' });
+        holder.appendChild(canvas);
+        root.appendChild(holder);
+        const context = canvas.getContext('webgpu');
+        if (!context) {
+            holder.remove();
+            throw new Error('Unable to obtain shared WebGPU layer context.');
+        }
+        context.configure({
+            device: this.device, format: this.format, alphaMode: 'premultiplied',
+            usage: globalThis.GPUTextureUsage.RENDER_ATTACHMENT | globalThis.GPUTextureUsage.COPY_SRC
+        });
+        return { holder, canvas, context, zIndex, members: new Set() };
+    }
+
+    syncSharedGpuLayers() {
+        const layers = this.sharedGpuLayers ??= new Map();
+        const groups = new Map();
+        for (const member of this.sharedGpuMembers ?? []) {
+            if (member.tmodel.exists?.() === false || member.tmodel.$dom?.element?.isConnected === false) {
+                this.unregisterSharedGpuMember(member);
+                continue;
+            }
+            if (!member.device || !member.particleCount || !member.tmodel.hasDom?.()) {
+                continue;
+            }
+            const band = this.getSharedGpuStackingBand(member);
+            if (!groups.has(band.key)) {
+                groups.set(band.key, { zIndex: band.zIndex, members: [] });
+            }
+            groups.get(band.key).members.push(member);
+        }
+        for (const [key, layer] of layers) {
+            if (!groups.has(key)) {
+                layer.context?.unconfigure();
+                layer.holder.remove();
+                layers.delete(key);
+            }
+        }
+        for (const [key, group] of groups) {
+            if (key === 'base') {
+                continue;
+            }
+            let layer = layers.get(key);
+            if (!layer) {
+                layer = this.createSharedGpuLayer(key, group.zIndex);
+                layers.set(key, layer);
+            }
+            layer.zIndex = group.zIndex;
+            layer.holder.style.zIndex = String(group.zIndex);
+            layer.members = new Set(group.members);
+            if (layer.canvas.width !== this.canvas.width) {
+                layer.canvas.width = this.canvas.width;
+            }
+            if (layer.canvas.height !== this.canvas.height) {
+                layer.canvas.height = this.canvas.height;
+            }
+            layer.canvas.style.width = this.canvas.style.width;
+            layer.canvas.style.height = this.canvas.style.height;
+            layer.canvas.style.left = this.canvas.style.left;
+            layer.canvas.style.top = this.canvas.style.top;
+            for (const member of group.members) {
+                member.canvas = layer.canvas;
+            }
+        }
+        return groups;
+    }
+
+    drawSharedGpuMember(pass, member, canvas) {
+        const element = member.tmodel.$dom?.element;
+        if (!element?.isConnected) {
+            return;
+        }
+        const rect = element.getBoundingClientRect();
+        const canvasRect = canvas.getBoundingClientRect();
+        const width = Number(this.canvasSize?.width) || canvasRect.width;
+        const height = Number(this.canvasSize?.height) || canvasRect.height;
+        const x = rect.left - canvasRect.left;
+        const y = rect.top - canvasRect.top;
+        member.drawIntoRenderPass(pass, { width, height, contentOffsetX: -x, contentOffsetY: -y });
+    }
+
+    renderSharedGpuScene() {
+        const groups = this.syncSharedGpuLayers();
+        const encoder = this.device.createCommandEncoder();
+        const view = this.context.getCurrentTexture().createView();
+        const baseMembers = groups.get('base')?.members ?? [];
+        const hasNative3D = this.isGpu3DScene() && this.tmodel.childHandles?.length > 0;
+        if (hasNative3D) {
+            this.encodeRenderPass(encoder, view);
+            if (baseMembers.length) {
+                const overlay = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }] });
+                for (const member of baseMembers) {
+                    member.canvas = this.canvas;
+                    this.drawSharedGpuMember(overlay, member, this.canvas);
+                }
+                overlay.end();
+            }
+        } else {
+            const basePass = encoder.beginRenderPass({
+                colorAttachments: [{ view, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }]
+            });
+            this.drawIntoRenderPass(basePass);
+            for (const member of baseMembers) {
+                member.canvas = this.canvas;
+                this.drawSharedGpuMember(basePass, member, this.canvas);
+            }
+            basePass.end();
+        }
+        for (const layer of this.sharedGpuLayers?.values() ?? []) {
+            const pass = encoder.beginRenderPass({
+                colorAttachments: [{
+                    view: layer.context.getCurrentTexture().createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 },
+                    loadOp: 'clear', storeOp: 'store'
+                }]
+            });
+            const members = [...layer.members].sort((a, b) => Number(a.tmodel.val?.('zIndex') ?? 0) - Number(b.tmodel.val?.('zIndex') ?? 0));
+            for (const member of members) {
+                this.drawSharedGpuMember(pass, member, layer.canvas);
+            }
+            pass.end();
+        }
+        this.device.queue.submit([encoder.finish()]);
+    }
+
+    updateUniforms(viewport = undefined) {
+        const bounds = this.canvasBounds ?? this.getParticleBounds();
+        const width = viewport?.width ?? bounds.width;
+        const height = viewport?.height ?? bounds.height;
+        const offsetX = viewport?.contentOffsetX ?? this.canvasX;
+        const offsetY = viewport?.contentOffsetY ?? this.canvasY;
+
+        this.device.queue.writeBuffer(this.uniformBuffer, 0, new Float32Array([
+            width, height, offsetX, offsetY, this.transitionStep, this.transitionActive ? 1 : 0, 0, 0
+        ]));
     }
 
     async waitForPresentedFrame() {
@@ -1042,22 +1960,25 @@ class ParticleRenderer {
     }
     
     render() {
-        if (!this.device || !this.context) {
+        if (this.sharedGpuOwner) {
+            this.sharedGpuOwner.requestSharedGpuFrame();
             return;
         }
-
-        if (!this.mountCanvasLayer()) {
+        if (!this.device || !this.context || !this.mountCanvasLayer()) {
             return;
         }
 
         this.resizeCanvas();
         this.repositionCanvas();
+        this.syncTModelSurfaces();
 
-        const commandEncoder = this.device.createCommandEncoder();
-
-        this.encodeRenderPass(commandEncoder, this.context.getCurrentTexture().createView());
-
-        this.device.queue.submit([commandEncoder.finish()]);
+        if (this.sharedGpuMembers?.size) {
+            this.renderSharedGpuScene();
+            return;
+        }
+        const encoder = this.device.createCommandEncoder();
+        this.encodeRenderPass(encoder, this.context.getCurrentTexture().createView());
+        this.device.queue.submit([encoder.finish()]);
     }
 
     completeTransition() {
@@ -1081,9 +2002,16 @@ class ParticleRenderer {
         if (!this.canvas || !this.device || !this.context) {
             return;
         }
+
+        const format = this.format;
+
+        if (typeof format !== "string") {
+            throw new Error("GPU renderer format is unavailable during capture.");
+        }
         
         this.resizeCanvas();
         this.repositionCanvas();
+        this.syncTModelSurfaces();
 
         const width = this.canvas.width;
         const height = this.canvas.height;
@@ -1122,7 +2050,7 @@ class ParticleRenderer {
         buffer.unmap();
         buffer.destroy();
 
-        if (this.format.startsWith("bgra")) {
+        if (format.startsWith("bgra")) {
             for (let i = 0; i < pixels.length; i += 4) {
                 const red = pixels[i];
 
@@ -1240,26 +2168,62 @@ class ParticleRenderer {
         }
 
         this.updateScrollElements();
+        this.observeTModelSurfaces();
 
         return true;
     }
     
+    isGpu3DScene() {
+        const perspective = this.tmodel.val?.('perspective') ?? this.tmodel.targets?.perspective;
+        return this.tmodel.targets?.renderer === 'gpu' && Number(perspective) > 0;
+    }
+
     encodeRenderPass(commandEncoder, view) {
+        if (this.isGpu3DScene() && this.tmodel.childHandles?.length) {
+            this.renderer3D ??= new ParticleRenderer3D(this);
+            this.renderer3D.encode(commandEncoder, view);
+            return;
+        }
+        const renderPass = commandEncoder.beginRenderPass({
+            colorAttachments: [{ view, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }]
+        });
+        this.drawIntoRenderPass(renderPass);
+        renderPass.end();
+    }
+
+    drawIntoRenderPass(renderPass, viewport = undefined) {
         const canDraw = this.pipeline && this.bindGroup && this.particleBuffer && this.targetParticleBuffer &&
             this.explodeFragmentBuffer && this.particleCount > 0;
+        const canDrawSurfaces = this.pipeline && this.bindGroup && this.surfaceParticleBuffer &&
+            this.surfaceFragmentBuffer && this.surfaceParticleCount > 0;
 
-        if (canDraw) {
-            this.updateUniforms();
+        if (canDraw || canDrawSurfaces) {
+            this.updateUniforms(viewport);
         }
 
-        const renderPass = commandEncoder.beginRenderPass({
-            colorAttachments: [{
-                view,
-                clearValue: { r: 0, g: 0, b: 0, a: 0 },
-                loadOp: "clear",
-                storeOp: "store"
-            }]
-        });
+        if (canDrawSurfaces) {
+            renderPass.setPipeline(this.pipeline);
+            renderPass.setVertexBuffer(0, this.surfaceParticleBuffer);
+            renderPass.setVertexBuffer(1, this.surfaceParticleBuffer);
+            renderPass.setVertexBuffer(2, this.surfaceFragmentBuffer);
+            // Preserve the original single-draw path when no images are used.
+            if (!this.surfaceTextureEntries.some(Boolean)) {
+                renderPass.setBindGroup(0, this.bindGroup);
+                renderPass.draw(6, this.surfaceParticleCount);
+            } else {
+                for (let i = 0; i < this.surfaceParticleCount;) {
+                    const current = this.surfaceTextureEntries[i]?.bindGroup ?? this.bindGroup;
+                    let end = i + 1;
+                    while (end < this.surfaceParticleCount &&
+                            (this.surfaceTextureEntries[end]?.bindGroup ?? this.bindGroup) === current) {
+                        end++;
+                    }
+                    renderPass.setBindGroup(0, current);
+                    renderPass.draw(6, end - i, 0, i);
+                    i = end;
+                }
+            }
+        }
 
         if (canDraw) {
             renderPass.setPipeline(this.pipeline);
@@ -1277,10 +2241,61 @@ class ParticleRenderer {
             }
         }
 
-        renderPass.end();
     }
 
     destroy() {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        this.renderer3D?.destroy();
+        this.renderer3D = undefined;
+        const wasSharedGpuMember = !!this.sharedGpuOwner;
+        if (wasSharedGpuMember) {
+            this.sharedGpuOwner.unregisterSharedGpuMember(this);
+        }
+        if (this.sharedGpuLayers) {
+            for (const layer of this.sharedGpuLayers.values()) {
+                layer.context?.unconfigure();
+                layer.holder?.remove();
+            }
+            this.sharedGpuLayers.clear();
+            // Keep each child's owner pointer until its own destroy() so it
+            // never destroys shared image-cache textures a second time.
+            this.sharedGpuMembers?.clear();
+        }
+        if (this.sharedGpuFrame !== undefined) {
+            cancelAnimationFrame(this.sharedGpuFrame);
+            this.sharedGpuFrame = undefined;
+        }
+        this.surfaceMutationObserver?.disconnect();
+        this.surfaceResizeObserver?.disconnect();
+        if (this.surfaceObserverRoot && this.surfaceScrollListener) {
+            this.surfaceObserverRoot.removeEventListener('scroll', this.surfaceScrollListener, true);
+        }
+        for (const element of this.surfacePaintedElements ?? []) {
+            element.removeAttribute?.('data-targetjs-gpu-surface');
+            element.removeAttribute?.('data-targetjs-gpu-image');
+        }
+        this.surfacePaintedElements?.clear();
+        if (this.ownsImageTextureCache) {
+            for (const entry of this.imageTextureCache?.values() ?? []) {
+                entry.texture?.destroy();
+            }
+            this.imageTextureCache?.clear();
+        }
+        this.surfaceTextureEntries = [];
+        this.surfaceObserverRoot = undefined;
+        this.surfaceMutationObserver = undefined;
+        this.surfaceResizeObserver = undefined;
+        this.surfaceScrollListener = undefined;
+        this.surfaceResizeObserved = new WeakSet();
+        this.surfaceParticleCount = 0;
+        this.surfaceParticleBuffer?.destroy();
+        this.surfaceFragmentBuffer?.destroy();
+        this.surfaceParticleBuffer = undefined;
+        this.surfaceFragmentBuffer = undefined;
+
         for (const element of this.scrollElements ?? []) {
             element.removeEventListener("scroll", this.onScroll);
         }
@@ -1296,8 +2311,10 @@ class ParticleRenderer {
         this.targetParticleBuffer?.destroy();
         this.uniformBuffer?.destroy();
        
-        this.context?.unconfigure();
-        this.canvasLayer?.remove();
+        if (!wasSharedGpuMember) {
+            this.context?.unconfigure();
+            this.canvasLayer?.remove();
+        }
         
         this.explodeFragmentBuffer?.destroy();
         this.explodeTexture?.destroy();
@@ -1312,6 +2329,7 @@ class ParticleRenderer {
         this.context = undefined;
         this.device = undefined;
         this.canvasLayer = undefined;
+        this.canvasHost = undefined;
         this.canvas = undefined;
         this.format = undefined;
 
@@ -1329,6 +2347,15 @@ class ParticleRenderer {
         this.explodeTextureReady = false;
 
         this.initializationPromise = undefined;
+        this.sharedGpuOwner = undefined;
+        this.sharedGpuMembers = undefined;
+        this.sharedGpuLayers = undefined;
+        this.sharedGpuFrame = undefined;
+        if (wasSharedGpuMember) {
+            this.imageTextureCache = new Map();
+        }
+        this.ownsImageTextureCache = true;
+        this.releaseDevice();
     }
 }
 

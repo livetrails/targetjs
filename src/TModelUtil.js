@@ -2,7 +2,7 @@
 import { TUtil } from "./TUtil.js";
 import { TargetUtil } from "./TargetUtil.js";
 import { TargetData } from "./TargetData.js";
-import { getRunScheduler, getManager, getLoader } from "./App.js";
+import { getRunScheduler, getManager, getLoader, getAnimationManager } from "./App.js";
 import { $Dom } from "./$Dom.js";
 import { ColorUtil } from "./ColorUtil.js";
 import { Easing } from "./Easing.js";
@@ -388,6 +388,10 @@ class TModelUtil {
             tmodel.isTextOnly() ? tmodel.$dom.text(tmodel.getHtml()) : tmodel.$dom.html(tmodel.getHtml());
         }
         tmodel.setLastUpdate('html');
+        // Native CSS 3D: perspective is a style on the containing element.
+        if (Object.hasOwn(tmodel.targets ?? {}, 'perspective')) {
+            TModelUtil.applyDomPerspective(tmodel, tmodel.val('perspective') ?? tmodel.targets.perspective);
+        }
     }   
     
     static initStyleMaps(tmodel) {
@@ -451,6 +455,11 @@ class TModelUtil {
                 continue;
             }
             
+            if (key === 'perspective' && TModelUtil.usesDomPerspective(tmodel)) {
+                TModelUtil.applyDomPerspective(tmodel, value);
+                continue;
+            }
+
             if (TargetData.transformMap[key]) {
                 const transformValue = frame ? value : TModelUtil.getTransformValue(tmodel, key);
 
@@ -473,6 +482,9 @@ class TModelUtil {
 
         if (transformUpdate) {
             tmodel.$dom.transform(TModelUtil.getTransformString(tmodel, tmodel.tfMap));
+            if (!commit && tmodel.lastBatch?.transformAnimation) {
+                getAnimationManager().syncTransform(tmodel, styleValues.keys());
+            }
         }
         
         if (!commit) {
@@ -665,6 +677,8 @@ class TModelUtil {
                 if (tmodel.$dom.css() !== css) {
                     tmodel.$dom.css(css);
                 }
+            } else if (key === 'perspective' && TModelUtil.usesDomPerspective(tmodel)) {
+                TModelUtil.applyDomPerspective(tmodel, tmodel.val(key));
             } else if (TargetData.attributeTargetMap[key]) {
                 tmodel.$dom.attr(key, tmodel.val(key));
             } else {
@@ -676,6 +690,28 @@ class TModelUtil {
         }
 
         tmodel.asyncStyleTargetMap.clear();
+    }
+
+    // The DOM renderer uses native CSS perspective; GPU surfaces keep their
+    // existing perspective transform behavior.
+    static usesDomPerspective(tmodel) {
+        const renderer = tmodel.targets?.renderer;
+        if (renderer === 'gpu' && TUtil.webGpuAvailable && !TUtil.webGpuDeviceFailed &&
+                Number(tmodel.val?.('perspective') ?? tmodel.targets?.perspective) > 0) {
+            return false;
+        }
+        return renderer === 'dom' || tmodel.dom3DHost === true ||
+            (renderer === 'gpu' && (!TUtil.webGpuAvailable || TUtil.webGpuDeviceFailed));
+    }
+
+    static applyDomPerspective(tmodel, value) {
+        const element = tmodel.$dom?.element;
+        if (!element || value === undefined || value === null || !TModelUtil.usesDomPerspective(tmodel)) {
+            return;
+        }
+        const css = typeof value === 'number' ? `${value}px` : String(value);
+        if (element.style.perspective !== css) { element.style.perspective = css; }
+        tmodel.styleMap.perspective = value;
     }
 
     static getTransformBaseFromActualValues(tmodel) {
@@ -700,17 +736,17 @@ class TModelUtil {
         return Number.isFinite(n) ? n : fallback;
     }
     
-    static shouldUseImplicitTransformOrder(tmodel) {
-        if (tmodel.val('useTargetTransformOrder')) {
+    static shouldUseImplicitTransformOrder(tmodel, names = tmodel.originalTargetNames ?? Object.keys(tmodel.targets ?? {})) {
+        if (tmodel.val?.('useTargetTransformOrder')) {
             return true;
         }
-        const names = tmodel.originalTargetNames || [];
 
         const hasAny = (arr) => arr.some(k => names.indexOf(k) >= 0);
 
         const hasPerspective = hasAny(["perspective"]);
         const hasTranslate = hasAny(["translateX", "translateY", "translateZ", "x", "y", "z"]);
-        const hasRotate = hasAny(["rotateX", "rotateY", "rotateZ"]) || (hasAny(["rotate3DX"]) && hasAny(["rotate3DY"]) && hasAny(["rotate3DZ"]) && hasAny(["rotate3DAngle"]));
+        const hasRotate = hasAny(["rotateX", "rotateY", "rotateZ"]) ||
+            ["rotate3DX", "rotate3DY", "rotate3DZ", "rotate3DAngle"].every(k => hasAny([k]));
         const hasSkew = hasAny(["skewX", "skewY", "skew"]);
         const hasScale = hasAny(["scaleX", "scaleY", "scaleZ"]) ||
                 (hasAny(["scale3DX"]) && hasAny(["scale3DY"]) && hasAny(["scale3DZ"]));
@@ -852,143 +888,119 @@ class TModelUtil {
         return map;        
     }
 
-    static getTransformString(tmodel, values) {
-        const processed = {};
-        const transformMap = {};
+    static getTransformOperationMap(values) {
+        const operations = {};
+        const has = key => TUtil.isDefined(values[key]);
+        const explicitTranslate = ['translateX', 'translateY', 'translateZ'].some(has);
+        const rotate3d = ['rotate3DX', 'rotate3DY', 'rotate3DZ', 'rotate3DAngle'].every(has);
+        const scale3d = ['scale3DX', 'scale3DY', 'scale3DZ'].every(has);
+        const skew = has('skewX') && has('skewY');
+        const number = (key, fallback = 0) => TModelUtil.num(values[key], fallback);
+        const processed = new Set();
 
-        const hasExplicitTranslate = TUtil.isDefined(values.translateX) || TUtil.isDefined(values.translateY) || TUtil.isDefined(values.translateZ);
-
-        const keys = Object.keys(values);
-
-        for (const key of keys) {
-            if (processed[key]) {
+        for (const key of Object.keys(values)) {
+            if (processed.has(key) || !has(key)) {
                 continue;
             }
-                                    
-            switch (key) {
-                case 'translateX':
-                case 'translateY':
-                case 'translateZ':
-                    if (values[key] !== null) {
-                        transformMap[key] = `${key}(${TModelUtil.num(values[key], 0)}px)`;
-                        processed[key] = true;
-                    }
-                    break;
 
-                case 'x':
-                case 'y':
-                case 'z':
-                {
-                    if (hasExplicitTranslate) {
-                        processed.x = processed.y = processed.z = true;
-                        break;
-                    }
-                    const x = `${TModelUtil.num(values.x, 0)}px`;
-                    const y = `${TModelUtil.num(values.y, 0)}px`;
-                    const z = `${TModelUtil.num(values.z, 0)}px`;
-
-
-                    transformMap['translate3d'] = `translate3d(${x}, ${y}, ${z})`;
-                    
-                    processed.x = processed.y = processed.z = true;
-                    break;
+            if (key === 'x' || key === 'y' || key === 'z') {
+                if (!explicitTranslate) {
+                    operations.translate3d = [number('x'), number('y'), number('z')];
                 }
-
-                case 'rotate':
-                case 'rotateX':
-                case 'rotateY':
-                case 'rotateZ':
-                case 'rotate3DX':
-                case 'rotate3DY':
-                case 'rotate3DZ':
-                case 'rotate3DAngle':
-                {
-                    const has3D = TUtil.isDefined(values.rotate3DX) && TUtil.isDefined(values.rotate3DY) && TUtil.isDefined(values.rotate3DZ) && TUtil.isDefined(values.rotate3DAngle);
-
-                    if (has3D) {
-                        transformMap['rotate3d'] = `rotate3d(${TModelUtil.num(values.rotate3DX, 0)}, ${TModelUtil.num(values.rotate3DY, 0)}, ${TModelUtil.num(values.rotate3DZ, 0)}, ${TModelUtil.num(values.rotate3DAngle, 0)}deg)`;
-
-                        processed.rotate3DX = processed.rotate3DY = processed.rotate3DZ = processed.rotate3DAngle = true;
-                    } else if (values[key] !== null) {
-                        transformMap[key] = `${key}(${TModelUtil.num(values[key], 0)}deg)`;
-                        processed[key] = true;
-                    }
-                    break;
+                processed.add('x');
+                processed.add('y');
+                processed.add('z');
+            } else if (key === 'translateX' || key === 'translateY' || key === 'translateZ') {
+                operations[key] = [number(key)];
+            } else if (key === 'rotate3DX' || key === 'rotate3DY' || key === 'rotate3DZ' || key === 'rotate3DAngle') {
+                if (rotate3d) {
+                    operations.rotate3d = [number('rotate3DX'), number('rotate3DY'), number('rotate3DZ'), number('rotate3DAngle')];
+                    ['rotate3DX', 'rotate3DY', 'rotate3DZ', 'rotate3DAngle'].forEach(name => processed.add(name));
                 }
-
-                case 'scale':
-                case 'scaleX':
-                case 'scaleY':
-                case 'scaleZ':
-                case 'scale3DX':
-                case 'scale3DY':
-                case 'scale3DZ':
-                {
-                    const has3D = TUtil.isDefined(values.scale3DX) && TUtil.isDefined(values.scale3DY) && TUtil.isDefined(values.scale3DZ);
-                    if (has3D) {
-                        transformMap['scale3d'] = `scale3d(${Number(values.scale3DX ?? 1)}, ${Number(values.scale3DY ?? 1)}, ${Number(values.scale3DZ ?? 1)})`;
-                        processed.scale3DX = processed.scale3DY = processed.scale3DZ = true;
-                    } else {
-                        transformMap[key] = `${key}(${TModelUtil.num(values[key], 1)})`;
-                        processed[key] = true;
-                    }
-                    break;
+            } else if (key === 'rotate' || key === 'rotateX' || key === 'rotateY' || key === 'rotateZ') {
+                if (!rotate3d) {
+                    operations[key] = [number(key)];
                 }
-
-                case 'skewX':
-                case 'skewY':
-                {
-                    const hasBoth = TUtil.isDefined(values.skewX) && TUtil.isDefined(values.skewY);
-                    if (hasBoth) {
-                        transformMap['skew'] = `skew(${Number(values.skewX ?? 0)}deg, ${Number(values.skewY ?? 0)}deg)`;
-                        processed.skewX = processed.skewY = true;
-                    } else if (values[key] !== null) {
-                        transformMap[key] = `${key}(${Number(values[key] ?? 0)}deg)`;
-                        processed[key] = true;
-                    }
-                    break;
+            } else if (key === 'scale3DX' || key === 'scale3DY' || key === 'scale3DZ') {
+                if (scale3d) {
+                    operations.scale3d = [number('scale3DX', 1), number('scale3DY', 1), number('scale3DZ', 1)];
+                    ['scale3DX', 'scale3DY', 'scale3DZ'].forEach(name => processed.add(name));
                 }
-
-                case 'perspective':
-                    transformMap[key] = `perspective(${TModelUtil.num(values.perspective, 0)}px)`;
-                    processed.perspective = true;
-
-                    break;
-
+            } else if (key === 'scale' || key === 'scaleX' || key === 'scaleY' || key === 'scaleZ') {
+                if (!scale3d) {
+                    operations[key] = [number(key, 1)];
+                }
+            } else if (key === 'skewX' || key === 'skewY') {
+                if (skew) {
+                    operations.skew = [number('skewX'), number('skewY')];
+                    processed.add('skewX');
+                    processed.add('skewY');
+                } else {
+                    operations[key] = [number(key)];
+                }
+            } else if (key === 'perspective') {
+                operations.perspective = [number(key)];
             }
         }
-        
-        let orderMap = {};
-        
-        const transformOrderList = tmodel.val('transformOrder'); 
-        
-        
-        if (Array.isArray(transformOrderList) && transformOrderList.length) {
-            transformOrderList.forEach((name, index) => { orderMap[name] = index; });
-        } else {
-            if (TModelUtil.shouldUseImplicitTransformOrder(tmodel)) {
-                if (tmodel.implicitTransformOrderVersion !== tmodel.targetsVersion) {
-                  tmodel.implicitTransformOrderMap = TModelUtil.buildImplicitTransformOrderMap(tmodel.originalTargetNames);
-                  tmodel.implicitTransformOrderVersion = tmodel.targetsVersion;
+
+        return operations;
+    }
+
+    static getOrderedTransformKeys(tmodel, operations) {
+        const explicit = tmodel.val?.('transformOrder') ?? tmodel.actualValues?.transformOrder;
+        const names = tmodel.originalTargetNames ?? Object.keys(tmodel.targets ?? {});
+        let orderMap;
+
+        if (Array.isArray(explicit) && explicit.length) {
+            orderMap = Object.fromEntries(explicit.map((name, index) => [name, index]));
+
+            if (orderMap.translate !== undefined) {
+                for (const name of ['translate3d', 'translateX', 'translateY', 'translateZ']) {
+                    orderMap[name] ??= orderMap.translate;
                 }
+            }
+        } else if (TModelUtil.shouldUseImplicitTransformOrder(tmodel, names)) {
+            if (tmodel.originalTargetNames && tmodel.implicitTransformOrderVersion === tmodel.targetsVersion && tmodel.implicitTransformOrderMap) {
                 orderMap = tmodel.implicitTransformOrderMap;
+            } else {
+                orderMap = TModelUtil.buildImplicitTransformOrderMap(names);
+                if (tmodel.originalTargetNames) {
+                    tmodel.implicitTransformOrderMap = orderMap;
+                    tmodel.implicitTransformOrderVersion = tmodel.targetsVersion;
+                }
             }
         }
-        
-        if (!Object.keys(orderMap).length) {
-            orderMap = TargetData.transformOrder;
-        }
 
-        const sortedKeys = Object.keys(transformMap).sort((a, b) => {
-            const ia = (orderMap[a] ?? 999);
-            const ib = (orderMap[b] ?? 999);
-            return ia - ib;
-        });
+        orderMap ||= TargetData.transformOrder;
+        return Object.keys(operations).sort((a, b) => (orderMap[a] ?? 999) - (orderMap[b] ?? 999));
+    }
 
-        const sortedTransforms = sortedKeys.map(key => transformMap[key]);
-        return sortedTransforms.join(' ');        
-    };
-    
+    static getTransformOperations(tmodel, values) {
+        const operations = TModelUtil.getTransformOperationMap(values);
+        return TModelUtil.getOrderedTransformKeys(tmodel, operations).map(name => ({ name, args: operations[name] }));
+    }
+
+    static getTransformString(tmodel, values) {
+        return TModelUtil.getTransformOperations(tmodel, values)
+            .filter(({ name }) => name !== 'perspective' || !TModelUtil.usesDomPerspective(tmodel)).map(({ name, args }) => {
+            if (name === 'translate3d') {
+                return `translate3d(${args.map(value => `${value}px`).join(', ')})`;
+            }
+            if (name === 'rotate3d') {
+                return `rotate3d(${args[0]}, ${args[1]}, ${args[2]}, ${args[3]}deg)`;
+            }
+            if (name === 'scale3d') {
+                return `scale3d(${args.join(', ')})`;
+            }
+            if (name === 'skew') {
+                return `skew(${args[0]}deg, ${args[1]}deg)`;
+            }
+            const unit = name.startsWith('translate') || name === 'perspective' ? 'px' :
+                name.startsWith('rotate') || name.startsWith('skew') ? 'deg' : '';
+            return `${name}(${args[0]}${unit})`;
+        }).join(' ');
+    }
+
     static calcAbsolutePositionFromDom(tmodel) {
         if (!tmodel.hasDom()) {
             return;

@@ -4,6 +4,8 @@ import { getRunScheduler, getAnimationManager, getVisibles } from "./App.js";
 import { TUtil } from "./TUtil.js";
 import { TargetUtil } from "./TargetUtil.js";
 import { TModelUtil } from "./TModelUtil.js";
+import { Easing } from "./Easing.js";
+import { ParticleUtil } from "./ParticleUtil.js";
 import { SearchUtil } from "./SearchUtil.js";
 import { ScheduleUtil } from "./ScheduleUtil.js";
 import { AnimationUtil } from "./AnimationUtil.js";
@@ -34,7 +36,7 @@ class TargetManager {
         }
 
         if (tmodel.isExecuted(key)) {
-            if (tmodel.hasUpdatingImperativeTargets(key)) {
+            if (TargetUtil.hasBlockingImperativeTargets(tmodel, key)) {
                 return;
             }
 
@@ -108,6 +110,142 @@ class TargetManager {
         getAnimationManager().animate(tmodel, batch, AnimationUtil.getAnimationHooks());
         
         tmodel.waapiBatch = undefined;
+    }
+
+    /**
+     * Stage 4: configure a lightweight GPU child's animation segment.
+     * TargetExecutor/TargetManager continue to own ordinary TModel targets;
+     * ParticleRuntime remains only the lightweight child program scheduler.
+     *
+     * Keep the segment descriptor on the existing execution object so runtime
+     * snapshot/restore and imperative overrides remain compatible.
+     */
+    prepareParticleSegment(runtime, execution, runtimeTarget, child) {
+        const target = runtimeTarget.target;
+        const segmentIndex = execution.segmentIndex;
+
+        execution.from = execution.values[segmentIndex];
+        execution.to = execution.values[segmentIndex + 1];
+        execution.steps = Math.max(0, Number(runtime.resolveOption(target.steps, child, segmentIndex)) || 0);
+        execution.interval = Math.max(0, Number(runtime.resolveOption(target.interval, child, segmentIndex)) || 0);
+
+        if (execution.steps > 0 && !execution.interval) {
+            execution.interval = 8;
+        }
+
+        execution.easingName = runtime.resolveOption(target.easing, child, segmentIndex);
+        // Each group segment gets a fresh execution, including loop restarts.
+        // Waiting until the next frame to start its clock adds a frame per
+        // segment. Keep deferred starts for hidden or pause-controlled groups.
+        if (execution.kind === 'group' && execution.steps > 0 && !execution.pauseOn &&
+                !runtime.visibilityPaused && child.isVisible()) {
+            execution.segmentStartTime = TUtil.now();
+        }
+        execution.segmentReady = true;
+    }
+
+    /** Apply an immediate GPU-child segment through the same manager as timed updates. */
+    snapParticleSegment(runtime, index, execution) {
+        const changed = runtime.setExecutionValue(index, execution, execution.to);
+        if (changed && execution.kind === "render") {
+            runtime.tmodel.requestParticleRender();
+        }
+    }
+
+    /**
+     * Advance active lightweight GPU child animations using one common
+     * TargetManager-owned clock, interpolation and completion path.
+     *
+     * The runtime provides stable child indices and sequencing promises, not
+     * another animation implementation. Operates in O(active animations) and
+     * does not allocate a full TModel for each GPU particle.
+     */
+    advanceParticleAnimations(runtime, now = TUtil.now()) {
+        const tmodel = runtime.tmodel;
+        let renderChanged = false;
+        let layoutChanged = false;
+
+        for (const execution of runtime.activeRenderExecutions) {
+            // A logical group has no draw slot (index -1). Its descendants
+            // inherit the transform written to the group by the runtime.
+            const isGroup = execution.kind === 'group';
+            const child = isGroup ? execution.group : tmodel.childHandles[execution.index];
+            // Removal/disposal may have invalidated a pending lightweight
+            // execution before the next animation frame arrives.
+            if (!child || execution.cancelled || (isGroup && !child.exists())) {
+                runtime.activeRenderExecutions.delete(execution);
+                const resolve = execution.resolve;
+                execution.resolve = undefined;
+                resolve?.();
+                continue;
+            }
+
+            const paused = child.val("isVisible") === false ||
+                (typeof execution.pauseOn === "function"
+                    ? execution.pauseOn.call(child)
+                    : execution.pauseOn === true);
+            // Reuse this decision so observing an animation never re-runs pauseOn.
+            const observer = execution.resolve;
+            if (observer?.particleSource && observer.particlePaused !== !!paused) {
+                runtime.setChildAnimationPaused(execution, !!paused);
+            }
+            if (paused) {
+                if (execution.segmentStartTime) {
+                    execution.pausedAt ??= now;
+                }
+                continue;
+            }
+
+            if (!execution.segmentStartTime) {
+                execution.segmentStartTime = now - execution.step * execution.interval;
+                execution.pausedAt = undefined;
+            } else if (execution.pausedAt !== undefined) {
+                execution.segmentStartTime += now - execution.pausedAt;
+                execution.pausedAt = undefined;
+            }
+
+            const elapsed = now - execution.segmentStartTime;
+            const step = execution.interval > 0
+                ? Math.min(Math.floor(elapsed / execution.interval), execution.steps)
+                : execution.steps;
+
+            if (step <= execution.step) {
+                continue;
+            }
+
+            const easing = execution.easingName
+                ? Easing.easingFunction(execution.easingName)
+                : undefined;
+            const progress = step / execution.steps;
+            const easedProgress = easing ? easing(progress) : progress;
+            const value = TModelUtil.morph(execution.targetName, execution.from, execution.to, easedProgress);
+            const valueChanged = runtime.setExecutionValue(execution.index, execution, value);
+
+            if (execution.kind === "render" && valueChanged &&
+                    ParticleUtil.affectsChildFlowLayout(execution.targetName)) {
+                layoutChanged = true;
+            }
+
+            if (execution.kind === "render") {
+                renderChanged ||= valueChanged;
+            }
+
+            execution.step = step;
+
+            if (step >= execution.steps) {
+                runtime.activeRenderExecutions.delete(execution);
+                const resolve = execution.resolve;
+                execution.resolve = undefined;
+                resolve?.();
+            }
+        }
+
+        if (layoutChanged) {
+            tmodel.invalidateLayout();
+        }
+        if (renderChanged) {
+            tmodel.requestParticleRender();
+        }
     }
 
     findOriginalTModel(tmodel, originalTargetName) {

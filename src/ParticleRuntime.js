@@ -1,9 +1,8 @@
-import { Easing } from "./Easing.js";
 import { ParticleUtil } from "./ParticleUtil.js";
 import { TargetUtil } from "./TargetUtil.js";
-import { TModelUtil } from "./TModelUtil.js";
+import { TargetExecutor } from "./TargetExecutor.js";
 import { TUtil } from "./TUtil.js";
-import { getRunScheduler } from "./App.js";
+import { getManager, getRunScheduler, getTargetManager } from "./App.js";
 import { TargetParser } from "./TargetParser.js";
 
 /**
@@ -33,7 +32,130 @@ class ParticleRuntime {
         this.visibilityPaused = false;
         this.restorePending = false;
         this.propertyOwners = new WeakMap();
+        this.groupAnimations = new Map();
+        this.stepWakeQueued = false;
         this.imperativeSequenceCount = 0;
+        // Collect imperative GPU animations started synchronously by a runtime function.
+        this.currentFunctionActions = undefined;
+    }
+
+    // The viewer needs one event per declaration, including callbacks that
+    // return undefined. Keep the counters off the serialized particle state.
+    recordChildExecution(index, key, notify = true) {
+        const manager = getManager();
+        if (!manager?.trackTargetExecution || !key) { return; }
+        const child = this.tmodel.childHandles[index];
+        if (!child) { return; }
+        let factoryKey = this.tmodel.childRuntimeStates[index]?.originalTargetName;
+        let factories;
+        if (child.parent === this.tmodel) {
+            if (!factoryKey) { return; }
+            factories = this.executionSources ??= new Map();
+        } else {
+            // Nested leaves share their GPU owner's storage. The collection
+            // name comes from addChildrenTree, e.g. ring.children[0].
+            if (!child.parent?.isGpuGroup || child.parent.disposed) { return; }
+            factoryKey = /^(children|addChildren)\[\d+\]$/.exec(child.type)?.[1];
+            if (!factoryKey) { return; }
+            const groups = this.groupExecutionSources ??= new WeakMap();
+            factories = groups.get(child.parent);
+            if (!factories) {
+                factories = new Map();
+                groups.set(child.parent, factories);
+            }
+        }
+        let fields = factories.get(factoryKey);
+        if (!fields) {
+            if (!ParticleUtil.isChildrenTarget(factoryKey)) { return; }
+            fields = new Map();
+            factories.set(factoryKey, fields);
+        }
+        let source = fields.get(key);
+        if (!source) {
+            source = { factoryKey, key, active: 0 };
+            fields.set(key, source);
+        }
+        if (notify) { manager.recordTargetExecution(child, key, "value", source); }
+        return source;
+    }
+
+    // A segment can be paused before its clock starts. Wait for the manager's
+    // first pauseOn decision instead of counting it during registration.
+    childAnimationPaused(execution) {
+        return this.visibilityPaused || execution.pausedAt !== undefined ||
+            (!execution.segmentStartTime && !!execution.pauseOn);
+    }
+
+    trackChildAnimation(execution, source) {
+        const resolve = execution.resolve;
+        if (!source || !resolve || resolve.particleSource === source) { return; }
+        // Completion, replacement, removal and disposal all consume this resolver
+        // once. Keep the tag on the callback, out of saved particle state.
+        const finish = () => {
+            if (!finish.particlePaused) { source.active--; }
+            resolve();
+        };
+        finish.particleSource = source;
+        finish.particlePaused = this.childAnimationPaused(execution);
+        if (!finish.particlePaused) { source.active++; }
+        execution.resolve = finish;
+    }
+
+    setChildAnimationPaused(execution, paused) {
+        const observer = execution.resolve;
+        const source = observer?.particleSource;
+        if (!source || observer.particlePaused === paused) { return; }
+        observer.particlePaused = paused;
+        if (paused) {
+            source.active--;
+        } else if (++source.active === 1) {
+            // The viewer can be asleep after every instance stopped moving.
+            this.recordChildExecution(execution.index, source.key);
+        }
+    }
+
+    // The viewer samples direct setTarget calls on the owner's event.
+    // Keep one entry per property, outside animation and snapshot state.
+    recordImmediateGroupWrite(writes, group, property, originalTargetName, originalTModel) {
+        let fields = writes.get(group);
+        if (!fields) {
+            fields = new Map();
+            writes.set(group, fields);
+        }
+        let write = fields.get(property);
+        if (!write) {
+            write = { isImperative: true, epoch: 0 };
+            fields.set(property, write);
+        }
+        write.originalTargetName = originalTargetName;
+        write.originalTModel = originalTModel;
+        write.lastUpdate = TUtil.now();
+        write.epoch++;
+    }
+
+    // A group has no particle index. Its target value stays live across
+    // every segment and loop, so reporting the start is sufficient.
+    recordGroupExecution({ group, targetKey, targetValue }) {
+        const manager = getManager();
+        if (!manager?.trackTargetExecution || this.disposed || group.disposed) { return; }
+        if (targetValue.declarationKey || targetValue.originalTargetName) {
+            manager.recordTargetExecution(group, targetKey, "value");
+        }
+    }
+
+    // A viewer can attach after a program starts. Only on attachment, pick
+    // up in-flight segments without invoking value() or replaying old actions.
+    reportActiveChildExecutions() {
+        for (const tracks of this.groupAnimations.values()) {
+            for (const record of tracks.values()) { this.recordGroupExecution(record); }
+        }
+        for (const execution of this.activeRenderExecutions) {
+            if (execution.imperativeKey || execution.cancelled || execution.kind === "group") { continue; }
+            const { index, targetIndex } = execution;
+            const key = this.tmodel.childRuntimePrograms[index]?.[targetIndex]?.key;
+            const paused = execution.resolve?.particlePaused ?? this.childAnimationPaused(execution);
+            this.trackChildAnimation(execution, this.recordChildExecution(index, key, !paused));
+        }
     }
 
     registerChild(index, originalTargetName, compiled) {
@@ -57,7 +179,18 @@ class ParticleRuntime {
         };
 
         if (hasRuntime) {
-            this.tmodel.pendingGpuChildRuntimeCounts[originalTargetName] = (this.tmodel.pendingGpuChildRuntimeCounts[originalTargetName] || 0) + 1;
+            TargetUtil.markCompiledChildPending(this.tmodel, this.tmodel.childRuntimeStates[index]);
+        }
+
+        // Literals and compiled functions such as x() can be assigned before
+        // the runtime program starts. Ignore renderer defaults and deferred keys.
+        if (getManager()?.trackTargetExecution && ParticleUtil.isChildrenTarget(originalTargetName)) {
+            const definition = this.tmodel.childHandles[index].targets;
+            for (const key in compiled.renderDefinition) {
+                if (Object.hasOwn(definition, key) && !key.endsWith("$")) {
+                    this.recordChildExecution(index, key);
+                }
+            }
         }
 
         return hasRuntime;
@@ -117,21 +250,7 @@ class ParticleRuntime {
     }
     
     hasPending(key, completionScope = "all") {
-        if (completionScope === "none") {
-            return false;
-        }
-
-        return this.tmodel.childRuntimeStates.some((state, index) => {
-            if (!state || (key !== undefined && state.originalTargetName !== key)) {
-                return false;
-            }
-
-            if (completionScope === "visible" && TargetUtil.shouldIgnoreChildForCompletion(this.tmodel.childHandles[index], "visible")) {
-                return false;
-            }
-
-            return !state.renderReady || !state.done || Object.keys(this.activeTargets[index] || {}).length > 0;
-        });
+        return TargetUtil.hasPendingCompiledChildren(this, key, completionScope);
     }
     
     hasPendingAny(completionScope = "all") {
@@ -142,7 +261,22 @@ class ParticleRuntime {
         return TargetParser.isIntervalTarget(runtimeTarget.target);
     }
 
-    prepareRestore() {
+    // Save data only. Promises, resolvers and group objects belong to the old run.
+    snapshotGroupAnimations(group) {
+        const tracks = this.groupAnimations.get(group);
+        if (!tracks) { return this.restoredGroups?.get(group); }
+        const result = [];
+        for (const record of tracks.values()) {
+            if (record.cancelled || !record.execution) { continue; }
+            const { property, targetValue, options, cycles, cycle } = record;
+            const { segmentIndex, step, steps, interval, easingName } = record.execution;
+            result.push({ property, targetValue, options, cycles, cycle, segmentIndex, step, steps, interval, easingName });
+        }
+        return result;
+    }
+
+    prepareRestore(restoredGroups) {
+        this.restoredGroups = restoredGroups;
         this.restorePending = true;
 
         this.restoredMainIndexes = [];
@@ -217,7 +351,17 @@ class ParticleRuntime {
         }
 
         this.restorePending = false;
-        
+        const groups = this.restoredGroups;
+        this.restoredGroups = undefined;
+        for (const [group, records] of groups ?? []) {
+            if (!group.exists()) { continue; }
+            for (const saved of records) {
+                const { property, targetValue, options, cycles } = saved;
+                this.startGroupAnimation(group, property, targetValue, options, cycles, saved)
+                    .catch(error => console.error(error));
+            }
+        }
+
         const mainIndexes = this.restoredMainIndexes.splice(0);
         const activationSequences = this.restoredActivationSequences.splice(0);
         const imperativeExecutions = this.restoredImperativeExecutions.splice(0);
@@ -296,7 +440,7 @@ class ParticleRuntime {
                 console.error(error);
             })
             .finally(() => {
-                delete activeTargets[activationId];
+                TargetUtil.finishCompiledActivation(this, state, activeTargets, activationId);
             });
 
         activeTargets[activationId] = promise;
@@ -305,96 +449,15 @@ class ParticleRuntime {
     }
     
     resumeImperativeExecution(index, execution) {
-        const child = this.tmodel.childHandles[index];
-        const state = this.tmodel.childRuntimeStates[index];
-        const runtimeTarget = execution?.imperativeTarget;
-
-        if (!child || !state || !runtimeTarget) {
-            return false;
-        }
-
-        if (execution.kind !== "render" && execution.kind !== "runtime") {
-            return false;
-        }
-
-        const imperativeKey = execution.imperativeKey || runtimeTarget.imperativeKey || `${execution.targetName}+`;
-
-        // Resume from the saved animation step rather than from the old absolute clock time.
-        if (execution.segmentReady && execution.interval > 0) {
-            execution.segmentStartTime = TUtil.now() - execution.step * execution.interval;
-            execution.pausedAt = undefined;
-        }
-
-        const targetValue = {
-            isImperative: true,
-            originalTargetName: runtimeTarget.originalTargetName,
-            originalTModel: runtimeTarget.originalTargetIsParent ? this.tmodel : undefined,
-            status: "updating",
-            value: runtimeTarget.target.value,
-            steps: runtimeTarget.target.steps || 0,
-            interval: runtimeTarget.target.interval || 0,
-            easing: runtimeTarget.target.easing,
-            cycles: runtimeTarget.target.cycles ?? 1
-        };
-
-        child.targetValues[imperativeKey] = targetValue;
-        child.addToUpdatingTargets(imperativeKey);
-        
-        const promise = this.runTarget(index, runtimeTarget, execution.targetIndex, execution.sequenceId, targetValue);
-
-        Promise.resolve(promise)
-            .catch(error => {
-                console.error(error);
-                return false;
-            })
-            .then(completed => {
-                if (this.disposed ||
-                    child.targetValues[imperativeKey] !== targetValue) {
-                    return;
-                }
-
-                targetValue.status = completed ? "done" : "cancelled";
-                child.removeFromUpdatingTargets(imperativeKey);
-
-                if (completed) {
-                    this.queueImperativeCompletion(
-                        runtimeTarget.originalTargetIsParent ? this.tmodel : undefined,
-                        runtimeTarget.originalTargetName
-                    );
-                }
-            });
-
-        return true;
+        return TargetExecutor.resumeCompiledImperativeTarget(this, index, execution);
     }
 
-    async continueActivatedSequence(index, nextTargetIndex, sequenceId) {
-        if (this.disposed) {
-            return;
-        }
-        
-        const state = this.tmodel.childRuntimeStates[index];
-        const program = this.tmodel.childRuntimePrograms[index];
-
-        if (!state || !program) {
-            return;
-        }
-
-        for (; !this.disposed && nextTargetIndex < program.length; nextTargetIndex++) {
-            const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
-            if (currentIndex < 0) {
-                return;
-            }
-
-            const runtimeTarget = program[nextTargetIndex];
-            if (runtimeTarget.mode !== "deferred") {
-                break;
-            }
-
-            const completed = await this.runTarget(currentIndex, runtimeTarget, nextTargetIndex, sequenceId);
-            if (!completed) {
-                return;
-            }
-        }
+    // Sequencing is owned by TargetExecutor. The runtime supplies child storage,
+    // cancellation, and the low-level execution of each compiled target.
+    continueActivatedSequence(index, nextTargetIndex, sequenceId) {
+        return TargetExecutor.executeCompiledProgram(this, index, {
+            mode: "continuation", startIndex: nextTargetIndex, sequenceId
+        });
     }
 
     resumeMainProgram(index) {
@@ -435,30 +498,7 @@ class ParticleRuntime {
     }
     
     complete(index) {
-        if (this.disposed) {
-            return;
-        }
-        
-        const tmodel = this.tmodel;
-        const state = tmodel.childRuntimeStates[index];
-
-        if (!state || state.done) {
-            return;
-        }
-
-        state.done = true;
-        state.started = false;
-
-        const originalTargetName = state.originalTargetName;
-        const count = Math.max(0, (tmodel.pendingGpuChildRuntimeCounts[originalTargetName] || 0) - 1);
-
-        if (count > 0) {
-            tmodel.pendingGpuChildRuntimeCounts[originalTargetName] = count;
-        } else {
-            delete tmodel.pendingGpuChildRuntimeCounts[originalTargetName];
-        }
-
-        this.queueOriginalCompletion(originalTargetName);
+        return TargetUtil.completeCompiledChild(this, index);
     }
 
     queueOriginalCompletion(originalTargetName) {
@@ -515,17 +555,7 @@ class ParticleRuntime {
     }
     
     completeOriginalTarget(originalTargetName) {
-        const tmodel = this.tmodel;
-
-        if (!tmodel.isTargetDone(originalTargetName) ||
-            !tmodel.isTargetTreeComplete(originalTargetName)) {
-            return false;
-        }
-
-        TargetUtil.cleanupTarget(tmodel, originalTargetName);
-        TargetUtil.shouldActivateNextTarget(tmodel, originalTargetName);
-
-        return true;
+        return TargetUtil.completeCompiledOriginalTarget(this.tmodel, originalTargetName);
     }
 
     queueStart(index) {
@@ -591,6 +621,7 @@ class ParticleRuntime {
             return false;
         }
 
+        tmodel.startInitialGpuGroupTargets?.();
         let queued = false;
 
         for (let index = 0; index < tmodel.childRuntimeStates.length; index++) {
@@ -665,136 +696,18 @@ class ParticleRuntime {
             });
     }
 
-    async runProgram(index) {
-        if (this.disposed) {
-            return;
-        }
-        
-        const state = this.tmodel.childRuntimeStates[index];
-        const program = this.tmodel.childRuntimePrograms[index];
-        const child = this.tmodel.childHandles[index];
-
-        if (!state || !program || !child) {
-            return;
-        }
-
-        const immediate = [];
-
-        while (!state.cancelled && state.nextTargetIndex < program.length && program[state.nextTargetIndex].mode === "immediate") {
-            const targetIndex = state.nextTargetIndex++;
-
-            immediate.push(this.runTarget(child.index, program[targetIndex], targetIndex, "main"));            
-        }
-
-        if (immediate.length) {
-            await Promise.all(immediate);
-        }
-
-        if (state.cancelled) {
-            return;
-        }
-
-        while (!state.cancelled && state.nextTargetIndex < program.length) {
-            const targetIndex = state.nextTargetIndex++;
-
-            await this.runTarget(child.index, program[targetIndex], targetIndex, "main");
-        }
+    runProgram(index) {
+        return TargetExecutor.executeCompiledProgram(this, index, {
+            mode: "main", sequenceId: "main"
+        });
     }
 
-    async runTarget(index, runtimeTarget, targetIndex, sequenceId = "main", owner) {
-        if (this.disposed || runtimeTarget.requiresRuntime === false) {
-            return false;
-        }
-
-        const state = this.tmodel.childRuntimeStates[index];
-        const child = this.tmodel.childHandles[index];
-
-        if (!state || !child || state.cancelled) {
-            return false;
-        }
-
-        const targetName = ParticleUtil.getTargetName(runtimeTarget.targetName);
-        if (sequenceId === "main" && state.overriddenMainTargets?.[targetName]) {
-            return false;
-        }        
-        const automaticLoop = sequenceId.startsWith("loop:");
-
-        if (automaticLoop &&
-            this.isTargetUpdating(index, targetName, sequenceId, targetIndex)) {
-            this.blockLoop(index, targetIndex);
-            return false;
-        }
-        
-        // Any newly activated target replaces the previous property owner.
-        this.cancelPropertyExecutions(index, targetName, sequenceId, targetIndex);
-
-        let owners = this.propertyOwners.get(state);
-
-        if (!owners) {
-            owners = new Map();
-            this.propertyOwners.set(state, owners);
-        }
-
-        const ownership = { sequenceId, targetIndex };
-        owners.set(targetName, ownership);
-
-        const cycleKey = this.getExecutionId(sequenceId, targetIndex);
-        state.targetCycles ??= {};
-
-        const isCancelled = () =>
-            this.disposed ||
-            state.cancelled ||
-            !child.exists() ||
-            owners.get(targetName) !== ownership ||
-            (owner && child.targetValues[runtimeTarget.imperativeKey] !== owner);
-
-        try {
-            while (!isCancelled()) {
-                if (this.isIntervalTarget(runtimeTarget)) {
-                    await this.runIntervalTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
-                } else if (runtimeTarget.renderable) {
-                    await this.runRenderTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
-                } else {
-                    await this.runRuntimeTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
-                }
-
-                if (isCancelled()) {
-                    return false;
-                }
-
-                const completedCycles = (state.targetCycles[cycleKey] || 0) + 1;
-                const cycles = this.getTargetCycles(runtimeTarget, child, completedCycles - 1);
-
-                if (completedCycles >= cycles) {
-                    break;
-                }
-
-                state.targetCycles[cycleKey] = completedCycles;
-            }
-
-            if (isCancelled()) {
-                return false;
-            }
-
-            if (!sequenceId.startsWith("imperative:") &&
-                this.isTargetInLoop(runtimeTarget, child)) {
-                this.queueLoop(child.index, targetIndex);
-            } else if (automaticLoop) {
-                delete state.loopTargets[targetIndex];
-                this.completeIfReady(child.index);
-            }
-
-            return true;
-        } finally {
-            if (owners.get(targetName) === ownership) {
-                owners.delete(targetName);
-                if (child.exists()) {
-                    this.queueBlockedLoops(child.index, targetName);
-                }
-            }
-
-            delete state.targetCycles[cycleKey];
-        }
+    // TargetExecutor owns per-target cycles, loop transitions, and ownership.
+    // The runtime still performs the actual wait / GPU property execution.
+    runTarget(index, runtimeTarget, targetIndex, sequenceId = "main", owner) {
+        return TargetExecutor.executeCompiledTarget(
+            this, index, runtimeTarget, targetIndex, sequenceId, owner
+        );
     }
 
     isTargetUpdating(index, key, sequenceId, targetIndex) {
@@ -1023,6 +936,7 @@ class ParticleRuntime {
         const child = this.tmodel.childHandles[index];
         const target = runtimeTarget.target;
         const targetName = runtimeTarget.targetName;
+        const source = !runtimeTarget.imperativeKey && this.recordChildExecution(index, runtimeTarget.key);
 
         let execution = this.getExecution(index, sequenceId, targetIndex);
 
@@ -1030,15 +944,30 @@ class ParticleRuntime {
             let value = target.value;
 
             if (typeof value === "function") {
-                value = value.call(child);
+                const actions = target.completionScope === "none" ? undefined : { pending: [] };
+                const previousActions = this.currentFunctionActions;
+                this.currentFunctionActions = actions;
+
+                // Keep the implicit context only while the user's function runs.
+                // Async operations after its first await must use an explicit promise.
+                try {
+                    value = value.call(child);
+                } finally {
+                    this.currentFunctionActions = previousActions;
+                }
 
                 if (value?.then) {
                     value = await value;
                 }
 
+                // Only implicit setTarget() work is optional. Explicit promises still block.
+                if (actions?.pending.length) {
+                    await Promise.all(actions.pending);
+                }
+
                 if (isCancelled()) {
                     return;
-                }            
+                }
             }
 
             if (isCancelled() || !TUtil.isDefined(value)) {
@@ -1093,14 +1022,14 @@ class ParticleRuntime {
             }
 
             if (!execution.segmentReady) {
-                this.prepareRenderSegment(execution, runtimeTarget, child);
+                getTargetManager().prepareParticleSegment(this, execution, runtimeTarget, child);
             }
 
             if (execution.cancelled || isCancelled()) {
                 return;
             }
 
-            await this.animateExecution(child.index, execution);
+            await this.animateExecution(child.index, execution, source);
 
             if (execution.cancelled || isCancelled()) {
                 return;
@@ -1150,6 +1079,7 @@ class ParticleRuntime {
 
     async runIntervalTarget(index, runtimeTarget, targetIndex, sequenceId, isCancelled) {
         const child = this.tmodel.childHandles[index];
+        if (!runtimeTarget.imperativeKey) { this.recordChildExecution(index, runtimeTarget.key); }
         let execution = this.getExecution(index, sequenceId, targetIndex);
 
         if (!execution) {
@@ -1214,6 +1144,10 @@ class ParticleRuntime {
             }
 
             for (const runtimeTarget of program) {
+                if (child.targetValues[`${runtimeTarget.targetName}+`]?.isImperative === true) {
+                    continue;
+                }
+
                 const isLayoutTarget = runtimeTarget.requiresRuntime === false && ParticleUtil.affectsChildLayout(runtimeTarget.targetName);
 
                 if (!isLayoutTarget && !runtimeTarget.requiresInitialResolution) {
@@ -1224,12 +1158,16 @@ class ParticleRuntime {
                 const value = TargetParser.isTargetSpecObject(resolved) ? resolved.value : resolved;
                 const initialValue = Array.isArray(value) ? value[0] : value;
 
+                const changedValue = tmodel.getChildValue(index, runtimeTarget.targetName) !== initialValue;
+                if (runtimeTarget.requiresInitialResolution || changedValue) {
+                    this.recordChildExecution(index, runtimeTarget.key);
+                }
                 if (runtimeTarget.requiresInitialResolution) {
                     runtimeTarget.requiresInitialResolution = false;
                     runtimeTarget.initialResolvedValue = value;
                 }
 
-                if (tmodel.getChildValue(index, runtimeTarget.targetName) === initialValue) {
+                if (!changedValue) {
                     continue;
                 }
 
@@ -1251,6 +1189,14 @@ class ParticleRuntime {
         return changed;
     }
 
+    isFragmentTransform(child, property) {
+        const model = this.tmodel;
+        return model.explodeChildrenState?.renderer === 'gpu' &&
+            child.parent === model && child.targets?.isInFlow === false &&
+            TargetParser.isExplodeChildrenTarget(model.childRuntimeStates[child.index]?.originalTargetName) &&
+            (property === 'x' || property === 'y' || property === 'scale' || property === 'opacity');
+    }
+
     async runRenderTarget(index, runtimeTarget, targetIndex, sequenceId, isCancelled) {
         if (isCancelled()) {
             return;
@@ -1259,6 +1205,7 @@ class ParticleRuntime {
         const child = tmodel.childHandles[index];
         const target = runtimeTarget.target;
         const targetName = runtimeTarget.targetName;
+        const source = !runtimeTarget.imperativeKey && this.recordChildExecution(index, runtimeTarget.key);
 
         let execution = this.getExecution(index, sequenceId, targetIndex);
 
@@ -1288,6 +1235,10 @@ class ParticleRuntime {
                 kind: "render",
                 targetName,
                 imperativeKey: runtimeTarget.imperativeKey,
+                // A parent-driven list uses the same GPU redraw clock as a scalar.
+                // Keep the normal list executor for segment timing and callbacks.
+                fragmentTransform: runtimeTarget.originalTargetIsParent === true &&
+                    !!runtimeTarget.imperativeKey && this.isFragmentTransform(child, targetName),
                 values,
                 isValueList,
                 pauseOn: target.pauseOn,
@@ -1317,14 +1268,14 @@ class ParticleRuntime {
             }
 
             if (!execution.segmentReady) {
-                this.prepareRenderSegment(execution, runtimeTarget, child);
+                getTargetManager().prepareParticleSegment(this, execution, runtimeTarget, child);
             }
 
             if (isCancelled() || execution.cancelled) {
                 return;
             }
 
-            await this.animateExecution(child.index, execution);
+            await this.animateExecution(child.index, execution, source);
 
             if (isCancelled() || execution.cancelled) {
                 return;
@@ -1341,51 +1292,16 @@ class ParticleRuntime {
         this.clearExecution(child.index, sequenceId, targetIndex);
     }
 
-    prepareRenderSegment(execution, runtimeTarget, child) {
-        const target = runtimeTarget.target;
-        const segmentIndex = execution.segmentIndex;
-
-        execution.from = execution.values[segmentIndex];
-        execution.to = execution.values[segmentIndex + 1];
-        execution.steps = Math.max(0, Number(this.resolveOption(target.steps, child, segmentIndex)) || 0);
-
-        execution.interval = Math.max(0, Number(this.resolveOption(target.interval, child, segmentIndex)) || 0);
-
-        if (execution.steps > 0 && !execution.interval) {
-            execution.interval = 8;
-        }
-
-        execution.easingName = this.resolveOption(target.easing, child, segmentIndex);
-
-        execution.segmentReady = true;
-    }
-    
     isTargetInLoop(runtimeTarget, child) {
-        const loop = runtimeTarget.target.loop;
-
-        return (typeof loop === "function" ? loop.call(child, runtimeTarget.key) : loop) === true;
+        return TargetExecutor.isCompiledTargetInLoop(runtimeTarget, child);
     }
 
     getTargetCycles(runtimeTarget, child, cycle) {
-        const option = runtimeTarget.target.cycles;
-        const cycles = typeof option === "function" ? option.call(child, cycle) : option;
-
-        return Math.max(1, Math.floor(Number(cycles) || 1));
+        return TargetExecutor.getCompiledTargetCycles(runtimeTarget, child, cycle);
     }
 
     completeIfReady(index) {
-        const state = this.tmodel.childRuntimeStates[index];
-
-        if (!state || state.done || !state.mainFinished) {
-            return;
-        }
-
-        if (Object.values(state.loopTargets || {}).some(Boolean) ||
-                Object.keys(this.activeTargets[index] || {}).length > 0) {
-            return;
-        }
-
-        this.complete(index);
+        return TargetUtil.completeCompiledChildIfReady(this, index);
     }
     
     resolveOption(value, child, segmentIndex = 0) {
@@ -1400,20 +1316,18 @@ class ParticleRuntime {
         return value;
     }
 
-    animateExecution(index, execution) {
+    animateExecution(index, execution, source) {
         if (execution.steps <= 0) {
-            const changed = this.setExecutionValue(index, execution, execution.to);
-
-            if (changed && execution.kind === "render") {
-                this.tmodel.requestParticleRender();
-            }
-
+            // TargetManager owns interpolation/snap; ParticleRuntime only
+            // waits for the target's completion and sequences its program.
+            getTargetManager().snapParticleSegment(this, index, execution);
             return Promise.resolve();
         }
         
         return new Promise(resolve => {
             execution.index = index;
             execution.resolve = resolve;
+            if (source) { this.trackChildAnimation(execution, source); }
 
             this.activeRenderExecutions.add(execution);
             this.requestAnimationFrame();
@@ -1421,8 +1335,53 @@ class ParticleRuntime {
     }
     
     setExecutionValue(index, execution, value) {
+        if (execution.kind === 'group') {
+            const group = execution.group;
+            if (!group?.exists() || group.val(execution.targetName) === value) {
+                return false;
+            }
+
+            group.val(execution.targetName, value);
+            return true;
+        }
+
         if (execution.kind === "render") {
-            return this.tmodel.setChildValue(index, execution.targetName, value, false);
+            const changed = this.tmodel.setChildValue(
+                index,
+                execution.targetName,
+                value,
+                false
+            );
+
+            if (changed && execution.imperativeKey) {
+                const child = this.tmodel.childHandles[index];
+
+                TargetUtil.notifyCompiledImperativeUpdate(child, execution.imperativeKey, execution.targetName);
+
+                // Out-of-flow explosion transforms redraw on the GPU clock.
+                // A completion-only chain needs its next layout at the end.
+                if (execution.fragmentTransform) {
+                    const source = this.tmodel.targets[execution.imperativeTarget.originalTargetName];
+                    const next = source?.activateNextTarget;
+                    if (source && !source.onUpdate && (!next || next.endsWith('$$'))) {
+                        return changed;
+                    }
+                }
+
+                // One layout wake covers all synchronous writes, including
+                // zero-step assignments. Keep the individual update callbacks.
+                if (!this.stepWakeQueued) {
+                    this.stepWakeQueued = true;
+                    queueMicrotask(() => {
+                        this.stepWakeQueued = false;
+                        if (!this.disposed) {
+                            getRunScheduler().scheduleOnlyIfEarlier(1, `gpuImperativeStep-${this.tmodel.oid}`);
+                        }
+                    });
+                }
+            }
+
+            return changed;
         }
 
         const child = this.tmodel.childHandles[index];
@@ -1432,7 +1391,6 @@ class ParticleRuntime {
         }
 
         child.actualValues[execution.targetName] = value;
-
         return true;
     }
     
@@ -1454,103 +1412,31 @@ class ParticleRuntime {
     }
     
     finishMainProgram(index, state) {
-        // The original index remains valid unless children were removed or reordered.
-        if (this.tmodel.childRuntimeStates[index] !== state) {
-            index = this.tmodel.childRuntimeStates.indexOf(state);
-        }
-
-        if (this.disposed || index < 0 || state.cancelled) {
-            return;
-        }
-
-        state.started = false;
-        state.mainFinished = true;
-
-        delete state.overriddenMainTargets;
-
-        this.completeIfReady(index);
+        return TargetUtil.finishCompiledMainProgram(this, index, state);
     }
 
     updateRenderExecutions() {
         if (this.disposed) {
             return;
         }
-        
+
         if (!this.tmodel.isVisible()) {
             this.pauseForVisibility();
             return;
         }
 
+        // Preserve lightweight-program scheduling here. TargetManager owns
+        // animation steps, easing, value writes, completion, and redraws.
         this.startQueuedPrograms();
         this.startQueuedLoops();
+        getTargetManager().advanceParticleAnimations(this);
 
-        const now = TUtil.now();
-        let renderChanged = false;
-        let layoutChanged = false;
-
-        for (const execution of this.activeRenderExecutions) {
-            const child = this.tmodel.childHandles[execution.index];
-            const paused = child.val("isVisible") === false || (typeof execution.pauseOn === "function" ? execution.pauseOn.call(child) : execution.pauseOn === true);            
-            if (paused) {
-                if (execution.segmentStartTime) {
-                    execution.pausedAt ??= now;
-                }
-                continue;
-            }
-
-            if (!execution.segmentStartTime) {
-                execution.segmentStartTime = now - execution.step * execution.interval;
-                execution.pausedAt = undefined;
-            } else if (execution.pausedAt !== undefined) {
-                execution.segmentStartTime += now - execution.pausedAt;
-                execution.pausedAt = undefined;
-            }
-
-            const elapsed = now - execution.segmentStartTime;
-            const step = execution.interval > 0 ? Math.min(Math.floor(elapsed / execution.interval), execution.steps) : execution.steps;
-
-            if (step <= execution.step) {
-                continue;
-            }
-
-            const easing = execution.easingName ? Easing.easingFunction(execution.easingName) : undefined;
-            const progress = step / execution.steps;
-            const easedProgress = easing ? easing(progress) : progress;
-            const value = TModelUtil.morph(execution.targetName, execution.from, execution.to, easedProgress);
-            const valueChanged = this.setExecutionValue(execution.index, execution, value);
-
-            if (execution.kind === "render" && valueChanged && ParticleUtil.affectsChildFlowLayout(execution.targetName)) {
-                layoutChanged = true;
-            }
-
-            if (execution.kind === "render") {
-                renderChanged ||= valueChanged;
-            }
-
-            execution.step = step;
-
-            if (step >= execution.steps) {
-                this.activeRenderExecutions.delete(execution);
-
-                const resolve = execution.resolve;
-                execution.resolve = undefined;
-                resolve();
-            }
-        }
-
-        if (layoutChanged) {
-            this.tmodel.invalidateLayout();
-        }
-
-        if (renderChanged) {
-            this.tmodel.requestParticleRender();
-        }
-
-        if (this.startQueueIndex < this.startQueue.length || this.loopQueue.length || this.activeRenderExecutions.size) {
+        if (this.startQueueIndex < this.startQueue.length ||
+                this.loopQueue.length || this.activeRenderExecutions.size) {
             this.requestAnimationFrame();
         }
     }
-    
+
     wait(interval) {
         if (this.disposed) {
             return Promise.resolve();
@@ -1603,111 +1489,295 @@ class ParticleRuntime {
         return program.findIndex(target => target.requiresRuntime !== false && target.targetName === cleanKey && target.mode === "immediate");
     }
     
-    async runActivatedSequence(index, startIndex, sequenceId) {
-        if (this.disposed) {
+    runActivatedSequence(index, startIndex, sequenceId) {
+        return TargetExecutor.executeCompiledProgram(this, index, {
+            mode: "activation", startIndex, sequenceId
+        });
+    }
+
+    // Logical GPU groups have no childHandles index. Their animation state still
+    // uses the shared TargetManager interpolation clock, like GPU leaf targets.
+    setGroupTarget(group, key, rawTarget, steps, interval, easing, originalTargetName, originalTModel) {
+        if (this.disposed || !group?.exists() || !group.isGpuGroup) {
+            return Promise.resolve(false);
+        }
+
+        const property = ParticleUtil.getTargetName(key);
+        const previousValue = group.val(property);
+        const initialValue = previousValue ?? (
+            property === 'scale' || property === 'opacity' ? 1 :
+            property === 'x' ? group.getX() :
+            property === 'y' ? group.getY() :
+            property === 'rotate' ? 0 :
+            property === 'width' ? group.getWidth() :
+            property === 'height' ? group.getHeight() : undefined
+        );
+
+        const isList = TargetParser.isListTarget(rawTarget);
+        const specification = isList ? rawTarget : TargetParser.isTargetSpecObject(rawTarget) ? rawTarget : { value: rawTarget };
+        let value = isList ? rawTarget.list : specification.value;
+
+        if (typeof value === 'function') {
+            value = value.call(group);
+        }
+
+        const innerList = TargetParser.isListTarget(value) ? value : undefined;
+        const listOptions = isList ? rawTarget : innerList;
+        if (listOptions) {
+            value = listOptions.list;
+        }
+
+        const hasOwnAnimationOptions = [specification.steps, specification.interval, specification.easing, specification.cycles]
+            .some(item => item !== undefined);
+        let parsedSteps = specification.steps ?? listOptions?.steps ?? steps ?? 0;
+        let parsedInterval = specification.interval ?? listOptions?.interval ?? interval;
+        const parsedEasing = specification.easing ?? listOptions?.easing ?? easing;
+        let values;
+
+        if (Array.isArray(value) && (listOptions || hasOwnAnimationOptions)) {
+            values = value;
+        } else if (Array.isArray(value)) {
+            // TargetJS shorthand [value, steps], rather than an animation list.
+            parsedSteps = value[1] ?? parsedSteps;
+            parsedInterval = value[2] ?? parsedInterval;
+            values = [initialValue ?? value[0], value[0]];
+        } else {
+            values = [initialValue ?? value, value];
+        }
+
+        this.cancelGroupTarget(group, property);
+
+        const lastValue = values.at(-1);
+        const hasAnimationSteps = typeof parsedSteps === 'function' ||
+            (Array.isArray(parsedSteps) ? parsedSteps.some(step => Number(step) > 0) : Number(parsedSteps) > 0);
+
+        const writes = getManager()?.immediateGroupWrites;
+        if (values.length < 2 || !hasAnimationSteps || !values.every(item => typeof item === 'number' && Number.isFinite(item))) {
+            if (values.length) {
+                group.val(property, lastValue);
+                if (writes && originalTargetName && originalTModel) {
+                    this.recordImmediateGroupWrite(writes, group, property, originalTargetName, originalTModel);
+                }
+            }
+            return Promise.resolve(true);
+        }
+
+        writes?.get(group)?.delete(property);
+        group.val(property, values[0]);
+
+        const targetValue = {
+            isImperative: true, originalTargetName, originalTModel, executionFlag: true,
+            status: 'updating', value: values, steps: parsedSteps, interval: parsedInterval ?? 8, easing: parsedEasing
+        };
+        // Initial group targets use the same '+' storage as setTarget().
+        // Keep the original source key only for the group's own definition.
+        if (!originalTargetName && group.targets?.[key] === rawTarget) {
+            targetValue.declarationKey = key;
+        }
+        const options = {
+            steps: parsedSteps, interval: parsedInterval, easing: parsedEasing,
+            pauseOn: specification.pauseOn ?? listOptions?.pauseOn
+        };
+
+        const loop = specification.loop === true || listOptions?.loop === true;
+        const rawCycles = typeof specification.cycles === 'function' ? specification.cycles.call(group, 0) : specification.cycles ?? listOptions?.cycles;
+        const cycles = loop || rawCycles === Infinity ? Infinity : Math.max(1, Math.floor(Number(rawCycles) || 1));
+
+        return this.startGroupAnimation(group, property, targetValue, options, cycles);
+    }
+
+    startGroupAnimation(group, property, targetValue, options, cycles, saved) {
+        const targetKey = `${property}+`;
+        const { originalTModel, originalTargetName, value: values } = targetValue;
+        group.targetValues[targetKey] = targetValue;
+        group.addToUpdatingTargets(targetKey);
+
+        const record = { group, property, targetKey, targetValue, options, cycles, cancelled: false, execution: undefined };
+        const tracks = this.groupAnimations.get(group) ?? new Map();
+        this.groupAnimations.set(group, tracks);
+        tracks.set(property, record);
+        this.recordGroupExecution(record);
+
+        const promise = (async () => {
+            for (let cycle = saved?.cycle ?? 0; cycle < cycles; cycle++) {
+                if (record.cancelled || this.disposed || !group.exists()) {
+                    return false;
+                }
+
+                record.cycle = cycle;
+                if (cycle > 0 && !saved) {
+                    group.val(property, values[0]);
+                }
+
+                for (let segmentIndex = saved?.segmentIndex ?? 0; segmentIndex < values.length - 1; segmentIndex++) {
+                    if (record.cancelled || this.disposed || !group.exists()) {
+                        return false;
+                    }
+
+                    const execution = {
+                        kind: 'group', group, targetName: property, values,
+                        from: values[segmentIndex], to: values[segmentIndex + 1], segmentIndex,
+                        step: 0, segmentStartTime: 0, pauseOn: options.pauseOn
+                    };
+                    if (saved) {
+                        // Reuse resolved options and the original endpoints to preserve
+                        // easing. The clock starts here, excluding time since capture.
+                        const { step, steps, interval, easingName } = saved;
+                        saved = undefined;
+                        if (step >= steps) { continue; }
+                        Object.assign(execution, { step, steps, interval, easingName, segmentReady: true });
+                        if (!execution.pauseOn && group.isVisible()) {
+                            execution.segmentStartTime = TUtil.now() - step * interval;
+                        }
+                    } else {
+                        getTargetManager().prepareParticleSegment(this, execution, { target: options }, group);
+                    }
+                    record.execution = execution;
+                    await this.animateExecution(-1, execution);
+                }
+            }
+
+            return !record.cancelled && !this.disposed && group.exists();
+        })().then(completed => {
+            const currentTracks = this.groupAnimations.get(group);
+            if (currentTracks?.get(property) !== record) {
+                return false;
+            }
+
+            currentTracks.delete(property);
+            if (!currentTracks.size) {
+                this.groupAnimations.delete(group);
+            }
+
+            targetValue.status = completed ? 'done' : 'cancelled';
+            group.removeFromUpdatingTargets(targetKey);
+            if (completed && originalTModel && originalTargetName) {
+                this.queueImperativeCompletion(originalTModel, originalTargetName);
+            }
+            return completed;
+        });
+
+        if (originalTModel && originalTargetName) {
+            if (this.currentFunctionActions) {
+                this.currentFunctionActions.pending.push(promise);
+            } else {
+                promise.catch(error => console.error(error));
+            }
+        }
+        return promise;
+    }
+
+    cancelGroupTarget(group, key) {
+        const pending = this.restoredGroups?.get(group);
+        if (pending) {
+            const keep = pending.filter(item => item.property !== ParticleUtil.getTargetName(key));
+            if (keep.length) { this.restoredGroups.set(group, keep); }
+            else { this.restoredGroups.delete(group); }
+        }
+        const tracks = this.groupAnimations.get(group);
+        const record = tracks?.get(ParticleUtil.getTargetName(key));
+        if (!record) {
             return;
         }
-        
-        const state = this.tmodel.childRuntimeStates[index];
-        const program = this.tmodel.childRuntimePrograms[index];
 
-        if (this.disposed || !state || !program || startIndex < 0 || startIndex >= program.length) {
-            return;
+        tracks.delete(record.property);
+        if (!tracks.size) {
+            this.groupAnimations.delete(group);
         }
 
-        const completed = await this.runTarget(index, program[startIndex], startIndex, sequenceId);
-        const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
+        record.cancelled = true;
+        record.targetValue.status = 'cancelled';
+        group.removeFromUpdatingTargets(record.targetKey);
 
-        if (completed && !this.disposed && currentIndex >= 0) {
-            await this.continueActivatedSequence(currentIndex, startIndex + 1, sequenceId);
+        if (record.execution) {
+            record.execution.cancelled = true;
+            this.activeRenderExecutions.delete(record.execution);
+            const resolve = record.execution.resolve;
+            record.execution.resolve = undefined;
+            resolve?.();
         }
     }
 
+    cancelGroupTargets(group) {
+        this.restoredGroups?.delete(group);
+        for (const key of [...(this.groupAnimations.get(group)?.keys() ?? [])]) {
+            this.cancelGroupTarget(group, key);
+        }
+    }
+
+    // A parent $$ batch does not await a promise per property. For a single
+    // numeric segment, register directly on the normal TargetManager clock.
+    // The full executor still handles sequences, overrides and function actions.
+    tryStartScalar(index, property, spec, sourceKey, batchId) {
+        const model = this.tmodel;
+        const child = model.childHandles[index];
+        const state = model.childRuntimeStates[index];
+        if (this.disposed || this.currentFunctionActions || !state?.done || state.cancelled ||
+            !child?.exists() || !ParticleUtil.isGpuTarget(property) ||
+            !Number.isFinite(spec?.value) || spec.list !== undefined ||
+            !Number.isFinite(spec.steps ?? 0) || !Number.isFinite(spec.interval ?? 0) ||
+            spec.cycles !== undefined ||
+            spec.loop !== undefined || spec.pauseOn !== undefined ||
+            typeof spec.easing === 'function' || Array.isArray(spec.easing) ||
+            this.isTargetUpdating(index, property)) {
+            return false;
+        }
+
+        const from = model.getChildValue(index, property) ??
+            (property === 'scale' || property === 'opacity' ? 1 : undefined);
+        if (!Number.isFinite(from)) { return false; }
+
+        const imperativeKey = property + '+';
+        // setChildTarget has already copied the scalar spec and filled in
+        // positional defaults. There is no list or cycle to normalize.
+        const owner = TargetExecutor.registerCompiledImperativeValue(child, imperativeKey, spec, sourceKey, model);
+        if (!state.mainFinished) {
+            (state.overriddenMainTargets ??= {})[property] = true;
+        }
+        const sequenceId = `imperative:batch:${imperativeKey}:${batchId}`;
+        const imperativeTarget = {
+            targetName: property, imperativeKey, renderable: true,
+            originalTargetName: sourceKey, originalTargetIsParent: true, target: spec
+        };
+        const fragmentTransform = this.isFragmentTransform(child, property);
+        const execution = {
+            index, sequenceId, targetIndex: 0, kind: 'render', targetName: property,
+            imperativeKey, imperativeTarget, fragmentTransform, values: [from, spec.value], isValueList: false,
+            segmentIndex: 0, step: 0, segmentStartTime: 0
+        };
+        const manager = getTargetManager();
+        manager.prepareParticleSegment(this, execution, imperativeTarget, child);
+        if (!execution.steps) {
+            manager.snapParticleSegment(this, index, execution);
+            // The write is immediate. As with the normal executor, keep the
+            // owner pending until the parent has finished issuing its batch.
+            queueMicrotask(() => TargetUtil.finalizeCompiledImperative(
+                this, child, imperativeKey, owner, !state.cancelled && child.exists()
+            ));
+            return true;
+        }
+
+        // Keep the ordinary execution record for cancellation and restore.
+        // The child's live index may change if an earlier sibling is removed.
+        this.setExecution(index, sequenceId, 0, execution);
+        execution.resolve = () => {
+            if (this.disposed) { return; }
+            this.clearExecution(child.index, sequenceId, 0);
+            const completed = !execution.cancelled && !state.cancelled && child.exists();
+            TargetUtil.finalizeCompiledImperative(this, child, imperativeKey, owner, completed);
+            if (state.blockedLoops) { this.queueBlockedLoops(child.index, property); }
+        };
+        this.activeRenderExecutions.add(execution);
+        if (!this.animationFrameRequested) { this.requestAnimationFrame(); }
+        return true;
+    }
+
     setImperativeTarget(index, key, rawTarget, steps, interval, easing, originalTargetName, originalTModel) {
-        if (this.disposed) {
-            return;
-        }
-
-        const child = this.tmodel.childHandles[index];
-
-        if (!child) {
-            return;
-        }
-
-        const imperativeKey = key.endsWith("+") ? key : `${key}+`;
-
-        // List targets carry their animation options beside the list, not beside a `value` property.
-        // Unwrap them without calling TargetParser.getValueStepsCycles(), which requires a full TModel.
-        const outerList = TargetParser.isListTarget(rawTarget) ? rawTarget : undefined;
-        const target = outerList ? { value: outerList.list } :
-            TargetParser.isTargetSpecObject(rawTarget) ? { ...rawTarget } : { value: rawTarget };
-        const innerList = TargetParser.isListTarget(target.value) ? target.value : undefined;
-        const listOptions = outerList ?? innerList;
-
-        const value = listOptions ? listOptions.list : target.value;
-        const parsedSteps = target.steps ?? listOptions?.steps ?? steps ?? 0;
-        const parsedInterval = target.interval ?? listOptions?.interval ?? interval ?? 0;
-        const parsedEasing = target.easing ?? listOptions?.easing ?? easing;
-        const cycles = target.cycles ?? listOptions?.cycles ?? 1;
-        const pauseOn = target.pauseOn ?? listOptions?.pauseOn;
-
-        const targetValue = {
-            isImperative: true,
-            originalTargetName,
-            originalTModel,
-            status: "updating",
-            value,
-            steps: parsedSteps || 0,
-            interval: parsedInterval || 0,
-            easing: parsedEasing,
-            cycles
-        };
-
-        child.targetValues[imperativeKey] = targetValue;
-        child.addToUpdatingTargets(imperativeKey);
-
-        const runtimeTarget = {
-            targetName: ParticleUtil.getTargetName(key),
-            imperativeKey,
-            renderable: ParticleUtil.isGpuTarget(key),
-
-            originalTargetName,
-            originalTargetIsParent: originalTModel === this.tmodel,
-
-            target: {
-                value,
-                steps: parsedSteps,
-                interval: parsedInterval,
-                easing: parsedEasing,
-                cycles,
-                pauseOn
-            }
-        };
-        
-        const state = this.tmodel.childRuntimeStates[index];
-
-        if (state && !state.mainFinished) {
-            (state.overriddenMainTargets ??= {}) [ParticleUtil.getTargetName(key)] = true;
-        }
-
-        const sequenceId = `imperative:${index}:${imperativeKey}:${++this.imperativeSequenceCount}`;
-        const promise = this.runTarget(index, runtimeTarget, 0, sequenceId, targetValue);
-
-        promise.then(completed => {
-            if (this.disposed ||
-                child.targetValues[imperativeKey] !== targetValue) {
-                return;
-            }
-
-            targetValue.status = completed ? "done" : "cancelled";
-            child.removeFromUpdatingTargets(imperativeKey);
-
-            if (completed) {
-                this.queueImperativeCompletion(originalTModel, originalTargetName);
-            }
-        });
-
-        return promise;
+        return TargetExecutor.executeCompiledImperativeTarget(
+            this, index, key, rawTarget, steps, interval, easing,
+            originalTargetName, originalTModel,
+            { renderable: ParticleUtil.isGpuTarget(key) }
+        );
     }
 
     queueImperativeCompletion(originalTModel, originalTargetName) {
@@ -1738,72 +1808,16 @@ class ParticleRuntime {
             const completions = this.tmodel.pendingImperativeCompletions;
             this.tmodel.pendingImperativeCompletions = new Map();
 
-            for (const [tmodel, targets] of completions) {
-                for (const key of targets) {
-                    TargetUtil.shouldActivateNextTarget(tmodel, key, 1, 0, true, "complete");
-                }
-            }
+            TargetUtil.notifyCompiledImperativeCompletions(completions);
 
             getRunScheduler().schedule(1, `gpuImperativeComplete-${this.tmodel.oid}`);
         });
     }
 
     activateTarget(index, key) {
-        const state = this.tmodel.childRuntimeStates[index];
-        const program = this.tmodel.childRuntimePrograms[index];
-
-        if (!state || !program) {
-            return false;
-        }
-
-        const startIndex = this.findTargetIndex(index, key);
-
-        if (startIndex < 0) {
-            throw new Error(`GPU child target "${key}" cannot be activated because it is not in the child runtime program.`);
-        }
-
-        const runtimeTarget = program[startIndex];
-
-        if (this.isIntervalTarget(runtimeTarget)) {
-            throw new Error(`GPU child target "${key}" cannot be activated.`);
-        }
-
-        const activationId = `${runtimeTarget.key}-${++state.activationCount}`;
-        const sequenceId = `activation:${activationId}`;
-        const activeTargets = this.activeTargets[index] ??= {}
-        
-        if (state.done) {
-            state.done = false;
-            this.tmodel.pendingGpuChildRuntimeCounts[state.originalTargetName] = (this.tmodel.pendingGpuChildRuntimeCounts[state.originalTargetName] || 0) + 1;
-        };
-
-        const promise = Promise.resolve()
-            .then(() => {
-                const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
-                if (currentIndex >= 0) {
-                    return this.runActivatedSequence(currentIndex, startIndex, sequenceId);
-                }
-            })
-            .catch(error => {
-                console.error(error);
-            })
-            .finally(() => {
-                delete activeTargets[activationId];
-
-                if (!this.disposed) {
-                    const currentIndex = this.tmodel.childRuntimeStates.indexOf(state);
-                    if (currentIndex >= 0) {
-                        this.completeIfReady(currentIndex);
-                    }
-                    TargetUtil.cleanupVisibleComplete(this.tmodel, state.originalTargetName);
-                }
-            });
-
-        activeTargets[activationId] = promise;
-
-        return true;
+        return TargetExecutor.activateCompiledTarget(this, index, key);
     }
-    
+
     pauseForVisibility() {
         if (this.disposed || this.visibilityPaused) {
             return;
@@ -1814,6 +1828,7 @@ class ParticleRuntime {
         const now = TUtil.now();
 
         for (const execution of this.activeRenderExecutions) {
+            this.setChildAnimationPaused(execution, true);
             if (execution.segmentStartTime) {
                 execution.pausedAt ??= now;
             }
@@ -1886,6 +1901,12 @@ class ParticleRuntime {
                 execution.cancelled = true;
             }
         }
+
+        for (const group of [...this.groupAnimations.keys()]) {
+            this.cancelGroupTargets(group);
+        }
+        this.groupAnimations.clear();
+        this.restoredGroups = undefined;
 
         for (const execution of this.activeRenderExecutions) {
             execution.cancelled = true;

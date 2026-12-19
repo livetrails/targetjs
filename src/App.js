@@ -17,8 +17,9 @@ import { TModelUtil } from "./TModelUtil.js";
 import "./ParticleTModel.js";
 
 let tApp;
-let queuedAppCalls = [];
-let appStarting = false;
+const queuedAppCalls = [];
+let requestStart;
+let provideApp;
 
 const AppFn = () => {
     const my = {};
@@ -59,13 +60,9 @@ const AppFn = () => {
                     }
                     return height;
                 },
-                initPageDom() {                    
-                    DomInit.initPageDoms(this.$dom); 
-                    
-                    if (queuedAppCalls.length) {
-                      queuedAppCalls.forEach(child => this.addChild(child));
-                      queuedAppCalls.length = 0;
-                    }
+                initPageDom() {
+                    DomInit.initPageDoms(this.$dom);
+                    for (const child of queuedAppCalls.splice(0)) { this.addChild(child); }
                 }
             });
     
@@ -124,7 +121,7 @@ const AppFn = () => {
 
         return my;
     };
-    
+
     my.stop = async function({ discardState = false } = {}) {
         my.runningFlag = false;
 
@@ -183,14 +180,6 @@ const AppFn = () => {
     return my;
 };
 
-const ensureRunning = () => {
-    if (tApp?.tRoot || document.readyState === "loading") {
-        return;
-    }
-
-    runApp();
-};
-
 const App = firstChild => {
     if (!firstChild) {
         return;
@@ -198,16 +187,13 @@ const App = firstChild => {
 
     const tmodel = firstChild instanceof TModel ? firstChild : TargetExecutor.createTModel("App", firstChild);
 
-    if (!tApp?.tRoot) {
+    if (!tApp?.tRoot || tApp.initialApp) {
         queuedAppCalls.push(tmodel);
-        if (document.readyState !== "loading") {
-            ensureRunning();
-        }
-
-        return tmodel;
+        provideApp?.(tmodel);
+        if (document.readyState !== "loading") { requestStart(); }
+    } else {
+        tApp.tRoot.addChild(tmodel);
     }
-
-    tApp.tRoot.addChild(tmodel);
     return tmodel;
 };
 
@@ -216,6 +202,10 @@ App.unmount = async () => {
         return;
     }
 
+    // Unmount can arrive before the page script has called App().
+    tApp.unmounting = true;
+    provideApp?.(null);
+    await App.ready;
     await tApp.stop();
 
     const root = tApp.tRoot;
@@ -245,6 +235,8 @@ App.unmount = async () => {
     App.oids = {};
     App.tmodelIdMap = {};
     tApp = undefined;
+    queuedAppCalls.length = 0;
+    prepareStartup();
 };
 
 App.oids = {};
@@ -252,12 +244,13 @@ App.tmodelIdMap = {};
 
 App.getOid = type => {
     const oids = App.oids;
-    if (!TUtil.isDefined(oids[type])) {
-        oids[type] = 0;
-    }
+    const num = oids[type] ?? 0;
+    oids[type] = num + 1;
 
-    const num = oids[type]++;
-    return { oid: num > 0 || type.endsWith('_') ? `${type}${num}` : type, num };
+    const base = /\d_*$/.test(type) ? `${type}_` : type;
+    const oid = num > 0 || base.endsWith('_') ? `${base}${num}` : base;
+
+    return { oid, num };
 };
 
 const isRunning = () => tApp ? tApp.runningFlag : false;
@@ -295,28 +288,43 @@ if (typeof window !== "undefined") {
     window.t = window.t || getTModelById;
 }
 
-const runApp = async () => {
-    if (tApp || appStarting) {
-        return;
-    }
+async function runApp() {
+    await TUtil.initWebGpu();
+    tApp = AppFn();
+    tApp.init();
 
-    appStarting = true;
-
+    // Only an embedded snapshot needs to wait for the first App() definition.
+    // Normal pages can start even when the DOM supplies all their models.
+    tApp.initialApp = queuedAppCalls[0] ?? new Promise(resolve => { provideApp = resolve; });
+    let resumed;
     try {
-        await TUtil.initWebGpu();
-
-        tApp = AppFn();
-        await tApp.init().start();
+        resumed = await state().restore();
     } finally {
-        appStarting = false;
+        provideApp = undefined;
+        tApp.initialApp = undefined;
     }
-};
+    if (resumed) {
+        // The first model was adopted by restore(). Attach any later calls once.
+        queuedAppCalls.shift();
+        for (const child of queuedAppCalls.splice(0)) { tApp.tRoot.addChild(child); }
+    } else if (!tApp.unmounting) {
+        await tApp.start();
+    }
+    return resumed;
+}
 
+// Resolving the same promise twice is harmless when both DOMContentLoaded
+// and App() request startup. Run after the current imports finish evaluating.
+function prepareStartup() {
+    App.ready = new Promise(resolve => { requestStart = resolve; }).then(runApp);
+}
+
+prepareStartup();
 if (typeof document !== "undefined") {
     if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", runApp);
+        document.addEventListener("DOMContentLoaded", requestStart, { once: true });
     } else {
-        runApp();
+        requestStart();
     }
 }
 

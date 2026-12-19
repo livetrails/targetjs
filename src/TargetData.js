@@ -154,6 +154,7 @@ class TargetData {
         textAlign: true,
         boxSizing: true,
         transformStyle: true,
+        depth: true,
         transformOrigin: true,
         attributes: true,
         justifyContent: true,
@@ -179,7 +180,9 @@ class TargetData {
         outline: true,
         backfaceVisibility: true,
         filter: true,
-        whiteSpace: true
+        whiteSpace: true,
+        touchAction: true,
+        overscrollBehavior: true
     };
 
     static scaleMap = {
@@ -461,7 +464,9 @@ class TargetData {
         pointerevents: 'pointerEvents',
         addchildren: 'addChildren',
         explodechildren: 'explodeChildren',
-        fetchimage: 'fetchImage'
+        fetchimage: 'fetchImage',
+        touchaction: 'touchAction',
+        overscrollbehavior: 'overscrollBehavior'
         
     };
 

@@ -409,6 +409,165 @@ class TargetUtil {
         }
     }
 
+    // Stage 7: lightweight children use the same TargetUtil completion
+    // boundary as full TModels. The compact state stays on ParticleTModel;
+    // this class alone decides when a GPU child has completed and when its
+    // originating TModel should be notified.
+    static markCompiledChildPending(tmodel, state) {
+        if (!state) {
+            return false;
+        }
+        const key = state.originalTargetName;
+        const counts = tmodel.pendingGpuChildRuntimeCounts ??= {};
+        counts[key] = (counts[key] || 0) + 1;
+        return true;
+    }
+
+    static reactivateCompiledChild(tmodel, state) {
+        if (!state || !state.done) {
+            return false;
+        }
+        state.done = false;
+        TargetUtil.markCompiledChildPending(tmodel, state);
+        return true;
+    }
+
+    static hasPendingCompiledChildren(runtime, key, completionScope = "all") {
+        if (completionScope === "none") {
+            return false;
+        }
+
+        // A positive count proves that at least one child is pending. Avoid
+        // scanning thousands of particles on every completion check. Visible
+        // completion must scan, since a pending child may be offscreen.
+        if (completionScope === "all") {
+            const counts = runtime.tmodel.pendingGpuChildRuntimeCounts;
+            if (key !== undefined && (counts?.[key] || 0) > 0) {
+                return true;
+            }
+            if (key === undefined && counts &&
+                    Object.values(counts).some(count => count > 0)) {
+                return true;
+            }
+        }
+
+        return runtime.tmodel.childRuntimeStates.some((state, index) => {
+            if (!state || (key !== undefined && state.originalTargetName !== key)) {
+                return false;
+            }
+            if (completionScope === "visible" &&
+                    TargetUtil.shouldIgnoreChildForCompletion(runtime.tmodel.childHandles[index], "visible")) {
+                return false;
+            }
+            return !state.renderReady || !state.done ||
+                Object.keys(runtime.activeTargets[index] || {}).length > 0;
+        });
+    }
+
+    static completeCompiledChild(runtime, index) {
+        if (runtime.disposed) {
+            return false;
+        }
+        const tmodel = runtime.tmodel;
+        const state = tmodel.childRuntimeStates[index];
+        if (!state || state.done) {
+            return false;
+        }
+        state.done = true;
+        state.started = false;
+
+        const key = state.originalTargetName;
+        const counts = tmodel.pendingGpuChildRuntimeCounts;
+        const remaining = Math.max(0, (counts[key] || 0) - 1);
+        if (remaining > 0) {
+            counts[key] = remaining;
+        } else {
+            delete counts[key];
+        }
+        runtime.queueOriginalCompletion(key);
+        return true;
+    }
+
+    static completeCompiledChildIfReady(runtime, index) {
+        const state = runtime.tmodel.childRuntimeStates[index];
+        if (!state || state.done || !state.mainFinished ||
+                Object.values(state.loopTargets || {}).some(Boolean) ||
+                Object.keys(runtime.activeTargets[index] || {}).length > 0) {
+            return false;
+        }
+        return TargetUtil.completeCompiledChild(runtime, index);
+    }
+
+    static finishCompiledMainProgram(runtime, index, state) {
+        // The child may have moved while one of its targets was awaiting.
+        if (runtime.tmodel.childRuntimeStates[index] !== state) {
+            index = runtime.tmodel.childRuntimeStates.indexOf(state);
+        }
+        if (runtime.disposed || index < 0 || state.cancelled) {
+            return false;
+        }
+        state.started = false;
+        state.mainFinished = true;
+        delete state.overriddenMainTargets;
+        return runtime.completeIfReady(index);
+    }
+
+    // Stage 6: the lightweight child has no DOM and cannot run the entire
+    // TModel completion pipeline. Keep its owner/status checks here, then use
+    // the normal TargetUtil notification on the original TModel.
+    static finalizeCompiledImperative(runtime, child, imperativeKey, owner, completed) {
+        if (runtime.disposed || !child ||
+                child.targetValues[imperativeKey] !== owner || owner.runtimeCompletionHandled) {
+            return false;
+        }
+
+        owner.runtimeCompletionHandled = true;
+        owner.status = completed ? 'done' : 'cancelled';
+        child.removeFromUpdatingTargets(imperativeKey);
+
+        if (completed) {
+            runtime.queueImperativeCompletion(owner.originalTModel, owner.originalTargetName);
+        }
+        return true;
+    }
+
+    static notifyCompiledImperativeUpdate(child, imperativeKey, updatedKey) {
+        TargetUtil.shouldActivateNextTarget(
+            child, imperativeKey, 0, 0, true, 'update', child, updatedKey
+        );
+    }
+
+    static notifyCompiledImperativeCompletions(completions) {
+        for (const [tmodel, targets] of completions) {
+            for (const key of targets) {
+                TargetUtil.shouldActivateNextTarget(tmodel, key, 1, 0, true, 'complete');
+            }
+        }
+    }
+
+    static finishCompiledActivation(runtime, state, activeTargets, activationId) {
+        delete activeTargets[activationId];
+        if (runtime.disposed) {
+            return;
+        }
+
+        const index = runtime.tmodel.childRuntimeStates.indexOf(state);
+        if (index >= 0) {
+            runtime.completeIfReady(index);
+        }
+        TargetUtil.cleanupVisibleComplete(runtime.tmodel, state.originalTargetName);
+    }
+
+    static completeCompiledOriginalTarget(tmodel, key) {
+        if (!tmodel.isTargetDone(key) || tmodel.isTargetTreeComplete(key) !== true) {
+            return false;
+        }
+
+        TargetUtil.cleanupTarget(tmodel, key);
+        TargetUtil.shouldActivateNextTarget(tmodel, key);
+        return true;
+    }
+
     static cleanupTarget(tmodel, key) {
         TargetUtil.cleanupVisibleComplete(tmodel, key);
 
@@ -725,11 +884,17 @@ class TargetUtil {
 
         return true;
     }
+
+    // The caller's scope controls waiting. Its animations stay tracked until they finish.
+    static hasBlockingImperativeTargets(tmodel, key) {
+        return tmodel.targets[key]?.completionScope !== 'none' && tmodel.hasUpdatingImperativeTargets(key);
+    }
+
     static isTargetFullyCompleted(tmodel, key) {
         let result = !tmodel.isTargetUpdating(key) && (tmodel.isTargetTreeComplete(key) === true);
 
         if (result && !tmodel.isTargetImperative(key)) {
-            result = !tmodel.hasUpdatingImperativeTargets(key);
+            result = !TargetUtil.hasBlockingImperativeTargets(tmodel, key);
         }
 
         if (result && key.endsWith('$$')) {
@@ -771,7 +936,7 @@ class TargetUtil {
                 return "activated targets";
             }
             
-            if (tmodel.hasUpdatingImperativeTargets(targetName)) {
+            if (TargetUtil.hasBlockingImperativeTargets(tmodel, targetName)) {
                 return  tmodel.oid + "." + targetName + ": " + tmodel.getUpdatingImperativeTargets(targetName);
             }
 
@@ -854,8 +1019,7 @@ class TargetUtil {
     }
     
     static hasCompletedDom(tmodel) {
-        return tmodel.isLightweightChild || tmodel.hasDom() || 
-                (!getManager().shouldHaveDom(tmodel) && (!tmodel.canHaveDom() || tmodel.hadDom));
+        return tmodel.isLightweightChild || tmodel.hasDom() ||!getManager().shouldHaveDom(tmodel);
     }
     
     static areTargetChildrenComplete(children, completionScope = 'all') {

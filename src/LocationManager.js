@@ -5,7 +5,7 @@ import { TargetData } from "./TargetData.js";
 import { TModelUtil } from "./TModelUtil.js";
 import { ScheduleUtil } from "./ScheduleUtil.js";
 import { TargetExecutor } from "./TargetExecutor.js";
-import { getTargetManager, getRunScheduler, tRoot, getEvents, getAnimationManager, getManager } from "./App.js";
+import { getTargetManager, getRunScheduler, tRoot, getEvents, getManager } from "./App.js";
 
 /*
  * It calculates the locations and dimensions of all objects and triggers the calculation of all targets. 
@@ -265,9 +265,6 @@ class LocationManager {
                 }
             }
 
-            const prevX = Math.floor(child.actualValues.x);
-            const prevY = Math.floor(child.actualValues.y);
-            
             if (child.isIncluded()) {
                 child.activateChangedPassiveTargets();
                 this.calculateTargets(child);
@@ -298,7 +295,7 @@ class LocationManager {
             }
 
             if (!child.excludeDefaultStyling()) {
-                this.fixLocation(child, prevX, prevY);
+                this.fixLocation(child);
             }
             
             const wasVisible = child.isVisible();
@@ -433,7 +430,10 @@ class LocationManager {
             delete BracketGenerator.pageMap[container.oid];
         }
 
-        return container.getChildren();
+        // A renderer can expose a flattened draw list through getChildren()
+        // while participating in layout through a different logical tree.
+        // Keep getChildren() for public APIs and use only its layout children.
+        return container.getLayoutChildren?.() ?? container.getChildren();
     }
 
     calcNextLocation(child, container, viewport) {
@@ -776,7 +776,8 @@ class LocationManager {
     
     retryDomTargets(tmodel) {
         const onDomReady = tmodel.targets.onDomReady;
-        const value = onDomReady?.value ?? onDomReady;
+        const source = onDomReady?.value ?? onDomReady;
+        const value = typeof source === "function" ? source.call(tmodel) : source;
 
         if (!value) {
             return;
@@ -785,9 +786,21 @@ class LocationManager {
         const targets = Array.isArray(value) ? value : [value];
 
         targets.forEach(targetName => {
-            if (!targetName.endsWith("$")) {
-                TargetUtil.activateSingleTarget(tmodel, targetName);
+            if (targetName.endsWith("$")) {
+                return;
             }
+
+            if (tmodel.targets[targetName]?.active === false) {
+                return;
+            }
+
+            // Reattaching a host keeps its existing fragments. Only the first
+            // attachment should auto-start a DOM-dependent child factory.
+            if (TargetData.requiresDom(targetName) && tmodel.isExecuted(targetName)) {
+                return;
+            }
+
+            TargetUtil.activateSingleTarget(tmodel, targetName);
         });
     }
 
@@ -798,28 +811,8 @@ class LocationManager {
         }
     }
 
-    fixLocation(tmodel, prevX, prevY) {
-
-        if (tmodel.hasValidAnimation() && tmodel.lastBatch?.transformAnimation) {
-            const xChanged = Math.floor(tmodel.actualValues.x) !== prevX;
-            const yChanged = Math.floor(tmodel.actualValues.y) !== prevY;
-
-            const autoTfUpdates = {};
-
-            if (xChanged && tmodel.getTargetStatus(tmodel.allTargetMap['x']) !== 'updating') {
-                autoTfUpdates.x = tmodel.actualValues.x;
-            }
-
-            if (yChanged && tmodel.getTargetStatus(tmodel.allTargetMap['y']) !== 'updating') {
-                autoTfUpdates.y = tmodel.actualValues.y;
-            }
-
-            if (Object.keys(autoTfUpdates).length) {
-                getAnimationManager().rebaseAutoLayoutTransform(tmodel, autoTfUpdates);
-                return;
-            }
-        }
-
+    fixLocation(tmodel) {
+        // Batch layout and target writes together before updating a native effect.
         tmodel.addToStyleTargetList('x');
         tmodel.addToStyleTargetList('y');
     }

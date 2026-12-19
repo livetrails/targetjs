@@ -1,4 +1,4 @@
-import { App, getRunScheduler, getAnimationManager, getDomTModelById, getEvents } from "./App.js";
+import { App, getRunScheduler, getAnimationManager, getDomTModelById, getEvents, getManager } from "./App.js";
 import { TargetExecutor } from "./TargetExecutor.js";
 import { TUtil } from "./TUtil.js";
 import { TargetParser } from "./TargetParser.js" ;
@@ -98,7 +98,8 @@ class BaseModel {
         this.activeTargetMap = {};
         this.activeTargetList = [];
 
-        this.originalTargetNames = Object.keys(this.targets).filter(key => !TargetData.excludedTargetKeys.has(key)).map(key => key.startsWith('_') ? key.slice(1) : key);
+        this.originalTargetNames = Object.keys(this.targets).filter(key => !TargetData.excludedTargetKeys.has(key))
+            .map(key => key.startsWith('_') ? key.slice(1) : key);
 
         const hasDomTarget = this.originalTargetNames.includes('$dom');
         const domExists = this.restoringRuntime ? this.restoredUsesExistingDom || hasDomTarget : Boolean($Dom.query(`#${this.oid}`) || hasDomTarget);
@@ -165,7 +166,8 @@ class BaseModel {
 
         const isInactiveKey = key.startsWith('_') || key.endsWith('$');
         
-        let needsTargetExecution = TargetData.mustExecuteTargets[cleanKey] || isInactiveKey || (targetType !== 'string' && targetType !== 'number' && targetType !== 'boolean');          
+        let needsTargetExecution = TargetData.mustExecuteTargets[cleanKey] || isInactiveKey ||
+            (targetType !== 'string' && targetType !== 'number' && targetType !== 'boolean');
 
         const isExternalEvent = !!TargetData.allEventMap[cleanKey];
         const isInternalEvent = !!TargetData.internalEventMap[cleanKey];
@@ -234,8 +236,9 @@ class BaseModel {
         }     
         
         if (TargetData.requiresDom(cleanKey)) {
+            // canTargetBeActivated waits for attachment via onDomReady.
+            // Preserve active so retryDomTargets can start an immediate target.
             this.addOnDomTarget(key);
-            this.targets[key].active = false;
         }
 
         if (TargetData.bypassInitialProcessingTargetMap[cleanKey]) {
@@ -298,11 +301,17 @@ class BaseModel {
             return;
         }
 
-        const values = Array.isArray(onDomReady) ? onDomReady : onDomReady.value;
-
-        if (Array.isArray(values) && !values.includes(key)) {
-            values.push(key);
-        }
+        // Preserve an existing readiness rule, including a single name or a
+        // dynamic list. Never mutate a list shared by other model instances.
+        const source = onDomReady.value ?? onDomReady;
+        const include = value => {
+            const names = Array.isArray(value) ? value : value ? [value] : [];
+            return names.includes(key) ? names : [...names, key];
+        };
+        const value = typeof source === 'function'
+            ? function() { return include(source.call(this)); }
+            : include(source);
+        this.targets.onDomReady = Object.hasOwn(onDomReady, 'value') ? { ...onDomReady, value } : value;
     }
     
     addToStyleTargetList(key, enforce) {
@@ -1147,6 +1156,11 @@ class BaseModel {
         }
     }
 
+    // The executor consumes createChild once when the factory returns.
+    activateChild(key, value, options = {}) {
+        return this.activateTarget(key, value, { ...options, asChild: true });
+    }
+
     activateTarget(key, value, options) {
         let actualValue = value;
         let actualOptions = options;
@@ -1163,9 +1177,8 @@ class BaseModel {
                 TargetUtil.resetTargetState(this, key, resetOptions);
             }
 
-            if (TUtil.isDefined(actualValue)) {
-                this.val(`___${key}`, actualValue);
-            }
+            // A new activation never reuses the previous argument.
+            this.val(`___${key}`, TUtil.isDefined(actualValue) ? actualValue : undefined);
 
             if (this.isVisible()) {
                 this.markLayoutDirty(key);
@@ -1201,7 +1214,8 @@ class BaseModel {
             }
             
             targetValue.onCompleteFired = false;
-                  
+            targetValue.createChild = actualOptions?.asChild === true;
+
             this.setTargetStatus(key, 'active');          
         }
 
@@ -1220,14 +1234,21 @@ class BaseModel {
             return;
         }
 
-        if (!this.targetMethodMap[targetName]) {
-            this.targetMethodMap[targetName] = [];
+        const names = Array.isArray(methodName) ? methodName : [methodName];
+        const frame = this.targetMethodMap[targetName] ||= [];
+        for (const name of names) {
+            if (!frame.includes(name)) {
+                frame.push(name);
+            }
         }
-        if (!this.targetMethodMap[targetName].includes(methodName)) {
-            this.targetMethodMap[targetName].push(methodName);
+
+        // Capture at execution time, not when TModelManager later analyzes visible/layout nodes.
+        // A second click can execute without putting the root back in hasLocationList.
+        const manager = getManager();
+        if (manager?.trackTargetExecution) {
+            manager.recordTargetExecution(this, targetName, names);
         }
     }  
 }
 
 export { BaseModel };
-
