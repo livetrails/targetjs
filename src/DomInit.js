@@ -251,7 +251,13 @@ class DomInit {
         }
 
         const trimmed = rawValue.trim();
-        const isFunction = /^function\s*\([\s\S]*?\)\s*\{[\s\S]*\}$/m.test(trimmed) || /^\(?[\w\s,]*\)?\s*=>\s*(\{[\s\S]*\}|\S+)/m.test(trimmed);         
+        // A closing parenthesis separates parameter-list whitespace from whitespace before =>.
+        const isArrow = /^(?:\([\w\s,]*\)|[ \t]*(?:async\s+)?\w+)\s*=>\s*\S/m.test(trimmed);
+
+        // Check the delimiters in order without retrying the body for every possible parameter list.
+        const functionStart = trimmed.search(/^function\s*\(/m);
+        const bodyStart = functionStart < 0 ? -1 : trimmed.slice(functionStart).search(/\)\s*\{/);
+        const isFunction = isArrow || (bodyStart >= 0 && /\}$/m.test(trimmed.slice(functionStart + bodyStart)));
         const isObject = /^(\{[\s\S]*\}|\[[\s\S]*\])$/.test(trimmed);
         const containsCode = ['return', 'setTarget', 'TargetJS.', 'addChild', 'addSibling', 'activateTarget', 'removeChild', 'removeAll'].some(keyword => trimmed.includes(keyword));
         

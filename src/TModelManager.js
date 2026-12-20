@@ -676,7 +676,7 @@ class TModelManager {
         }
 
         for (const key of [...tmodel.noDomUpdatingTargets]) {
-            const targetValue = tmodel.targetValues[key];
+            const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
             if (!targetValue) {
                 continue;

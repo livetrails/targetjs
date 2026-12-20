@@ -36,6 +36,52 @@ class TargetUtil {
         };
     }
 
+    // A target can be inactive (_), imperative (+), or sequenced ($ or $$).
+    // Check the decorated name too, before it becomes a key in another map.
+    static isSafeTargetKey(key) {
+        return typeof key === 'string' && !/^_?(?:__proto__|constructor|prototype)[+$]*$/.test(key);
+    }
+
+    static getOwnTarget(records, key) {
+        if (!records || records === Object.prototype || !TargetUtil.isSafeTargetKey(key) || !Object.hasOwn(records, key)) {
+            return;
+        }
+
+        const record = records[key];
+        return record === Object.prototype ? undefined : record;
+    }
+
+    static ensureTargetValue(tmodel, key) {
+        const values = tmodel.targetValues;
+        if (!TargetUtil.isSafeTargetKey(key) || values === Object.prototype) {
+            return;
+        }
+        const current = TargetUtil.getOwnTarget(values, key);
+        if (current) {
+            return current;
+        }
+
+        const value = TargetUtil.emptyValue();
+        // Create an own data property even when the prototype defines a setter.
+        Object.defineProperty(values, key, {
+            value, writable: true, enumerable: true, configurable: true
+        });
+        return value;
+    }
+
+    static ensureChildTargetMap(maps, index) {
+        if (!Number.isInteger(index) || index < 0) {
+            return;
+        }
+        const current = Object.getOwnPropertyDescriptor(maps, index)?.value;
+        if (current && current !== Object.prototype) {
+            return current;
+        }
+        const map = Object.create(null);
+        maps[index] = map;
+        return map;
+    }
+
     static getTargetName(name) {
         if (!name) {
             return;
@@ -68,7 +114,10 @@ class TargetUtil {
     }
 
     static bindTarget(tmodel, key, prevKey, nextKey, keyIndex) {
-        let target = tmodel.targets[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        if (!target) {
+            return;
+        }
         
         const getPrevValue = () => {
             if (prevKey) {
@@ -127,6 +176,9 @@ class TargetUtil {
         }
 
         Object.keys(target).forEach(method => {
+            if (!TargetUtil.isSafeTargetKey(method)) {
+                return;
+            }
             const originalMethod = target[method];
             const sourceMethod = originalMethod?.__targetjsSource ?? originalMethod;
             const shouldWrap = method === 'value' || (typeof sourceMethod === 'function' && TargetData.isLifeCycleMethod(method));
@@ -179,9 +231,14 @@ class TargetUtil {
         const isUpdateMode = mode === "update";
         const isCompleteMode = !isUpdateMode;
 
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+        if (!targetValue) {
+            return;
+        }
+
         if (tmodel.isTargetImperative(key)) {
-            const {originalTModel, originalTargetName} = tmodel.targetValues[key];
-            const originalValue = originalTModel?.targetValues[originalTargetName];
+            const {originalTModel, originalTargetName} = targetValue;
+            const originalValue = TargetUtil.getOwnTarget(originalTModel?.targetValues, originalTargetName);
 
             if (originalValue) {
                 originalValue.updateCount++;
@@ -199,9 +256,8 @@ class TargetUtil {
             return;
         }
 
-        const target = tmodel.targets[key];
-        const targetValue = tmodel.targetValues[key];
-        if (!target || !targetValue) {
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        if (!target) {
             return;
         }
 
@@ -250,7 +306,11 @@ class TargetUtil {
                 const prevOk = isEndTrigger ? TargetUtil.arePreviousTargetsComplete(tmodel, nextTarget) : false;
                 
                 if (isEndTrigger) {
-                    (tmodel.targetValues[nextTarget] ??= TargetUtil.emptyValue()).previousTargetsStatus = prevOk;
+                    const nextValue = TargetUtil.ensureTargetValue(tmodel, nextTarget);
+                    if (!nextValue) {
+                        return;
+                    }
+                    nextValue.previousTargetsStatus = prevOk;
                 }
 
                 if (waitingForDom) {
@@ -347,7 +407,10 @@ class TargetUtil {
             return;
         }
         
-        const nextValue = tmodel.targetValues[nextTarget];
+        const nextValue = TargetUtil.getOwnTarget(tmodel.targetValues, nextTarget);
+        if (!nextValue) {
+            return;
+        }
         nextValue.loadingSourceKey = sourceKey;
         
         if (nextTarget.endsWith('$$')) {
@@ -364,7 +427,7 @@ class TargetUtil {
     }
 
     static fireOnUpdate(tmodel, key, updatedTModel = tmodel, updatedKey = key) {
-        const target = tmodel.targets[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
 
         if (typeof target?.onUpdate === 'function') {
             target.onUpdate.call(tmodel, updatedTModel, updatedKey);
@@ -500,15 +563,20 @@ class TargetUtil {
 
     static finishCompiledMainProgram(runtime, index, state) {
         // The child may have moved while one of its targets was awaiting.
-        if (runtime.tmodel.childRuntimeStates[index] !== state) {
-            index = runtime.tmodel.childRuntimeStates.indexOf(state);
-        }
-        if (runtime.disposed || index < 0 || state.cancelled) {
+        const states = runtime.tmodel.childRuntimeStates;
+        if (!state || state === Object.prototype || runtime.disposed) {
             return false;
         }
-        state.started = false;
-        state.mainFinished = true;
-        delete state.overriddenMainTargets;
+        if (!Number.isInteger(index) || states[index] !== state) {
+            index = states.indexOf(state);
+        }
+        const current = Object.getOwnPropertyDescriptor(states, index)?.value;
+        if (index < 0 || current !== state || current.cancelled) {
+            return false;
+        }
+        current.started = false;
+        current.mainFinished = true;
+        delete current.overriddenMainTargets;
         return runtime.completeIfReady(index);
     }
 
@@ -546,14 +614,18 @@ class TargetUtil {
     }
 
     static finishCompiledActivation(runtime, state, activeTargets, activationId) {
-        delete activeTargets[activationId];
-        if (runtime.disposed) {
+        if (runtime.disposed || !TargetUtil.isSafeTargetKey(activationId)) {
             return;
         }
 
         const index = runtime.tmodel.childRuntimeStates.indexOf(state);
         if (index >= 0) {
-            runtime.completeIfReady(index);
+            // A late completion must still belong to the child's own activation map.
+            const current = Object.getOwnPropertyDescriptor(runtime.activeTargets, index)?.value;
+            if (current && current === activeTargets && current !== Object.prototype) {
+                delete current[activationId];
+                runtime.completeIfReady(index);
+            }
         }
         TargetUtil.cleanupVisibleComplete(runtime.tmodel, state.originalTargetName);
     }
@@ -577,9 +649,12 @@ class TargetUtil {
             return false;
         }
 
-        const target = tmodel.targets[key];
-        const targetValue = tmodel.targetValues[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
+        if (!targetValue) {
+            return false;
+        }
         if (!targetValue.onCompleteFired) {
             targetValue.onCompleteFired = true;
 
@@ -607,23 +682,24 @@ class TargetUtil {
 
         TargetUtil.bubbleInvokerCompletion(tmodel, key);
 
-        const sourceKey = tmodel.targetValues[key]?.loadingSourceKey;
+        const currentValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+        const sourceKey = currentValue?.loadingSourceKey;
 
         if (sourceKey) {
-            delete tmodel.targetValues[key].loadingSourceKey;
-            delete tmodel.targetValues[key].loadingResult;
+            delete currentValue.loadingSourceKey;
+            delete currentValue.loadingResult;
             TargetUtil.shouldActivateNextTarget(tmodel, sourceKey, 0, 0, false, "update");
         }
 
         return true;
     }
 
-    static cleanupVisibleComplete(tmodel, key, target = tmodel.targets[key]) {
+    static cleanupVisibleComplete(tmodel, key, target = TargetUtil.getOwnTarget(tmodel.targets, key)) {
         if (!target || typeof target.onVisibleComplete !== "function") {
             return false;
         }
 
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
         if (!targetValue) {
             return false;
@@ -663,7 +739,7 @@ class TargetUtil {
 
         visited.add(sig);
 
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
         if (!targetValue) {
             return;
         }
@@ -703,7 +779,10 @@ class TargetUtil {
     }
 
     static snapshotTriggeredByCompleteCounts(tmodel, nextTarget) {
-        const nextTargetValue = tmodel.targetValues[nextTarget] ||= TargetUtil.emptyValue();
+        const nextTargetValue = TargetUtil.ensureTargetValue(tmodel, nextTarget);
+        if (!nextTargetValue) {
+            return;
+        }
 
         const map = nextTargetValue.triggeredByCompleteCountMap ||= new Map();
 
@@ -728,7 +807,10 @@ class TargetUtil {
     }
 
     static activateTargetOnce(tmodel, nextTarget) {
-        const nextTargetValue = (tmodel.targetValues[nextTarget] ||= TargetUtil.emptyValue());
+        const nextTargetValue = TargetUtil.ensureTargetValue(tmodel, nextTarget);
+        if (!nextTargetValue) {
+            return false;
+        }
         const last = nextTargetValue.activationTime ?? 0;
         if (last > 0 && last >= tmodel.getLastUpdate(nextTarget) &&
                 !tmodel.isTargetComplete(nextTarget)) {
@@ -954,8 +1036,8 @@ class TargetUtil {
 
     static isTargetTreeComplete(tmodel, key, completionScopeOverride) {
 
-        const target = tmodel.targets[key];
-        const targetValue = tmodel.targetValues[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
         const childAction = targetValue?.childAction;
 
         if (target) {
@@ -1181,13 +1263,16 @@ class TargetUtil {
     }
 
     static markTargetChildAction(tmodel, key, child, action) {
-        if (!child || !tmodel?.targets[key] ||
-                typeof tmodel.targets[key] !== "object") {
+        const target = TargetUtil.getOwnTarget(tmodel?.targets, key);
+        if (!child || !target || typeof target !== "object" || !TargetUtil.isSafeTargetKey(action)) {
             return;
         }
 
-        const targetValue = tmodel.targetValues[key] ??= TargetUtil.emptyValue();
+        const targetValue = TargetUtil.ensureTargetValue(tmodel, key);
 
+        if (!targetValue) {
+            return;
+        }
         const children = targetValue[action] ??= [];
 
         if (!children.includes(child)) {
@@ -1216,7 +1301,7 @@ class TargetUtil {
     }
 
     static wrapTarget(tmodel, target, key) {
-        if (!TargetData.controlTargetMap[key]) {
+        if (TargetUtil.isSafeTargetKey(key) && !TargetData.controlTargetMap[key]) {
             tmodel.targets[key] = {
                 value: target,
                 originalTargetName: TargetUtil.currentTargetName,
@@ -1343,7 +1428,7 @@ class TargetUtil {
     }
 
     static resetTargetChildActions(tmodel, key, options = {}, visited = new Set()) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
         if (!targetValue) {
             return;
@@ -1361,7 +1446,7 @@ class TargetUtil {
     }
     
     static clearTriggeredByCompleteCount(tmodel, nextTarget, key) {
-        const nextTargetValue = tmodel.targetValues[nextTarget];
+        const nextTargetValue = TargetUtil.getOwnTarget(tmodel.targetValues, nextTarget);
         const map = nextTargetValue?.triggeredByCompleteCountMap;
 
         if (!map) {
@@ -1376,7 +1461,7 @@ class TargetUtil {
     }
 
     static resetTargetStateOnly(tmodel, key) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
         const nextTarget = tmodel.targets[key]?.activateNextTarget;
 
         if (nextTarget?.endsWith("$$")) {
@@ -1414,7 +1499,7 @@ class TargetUtil {
     }
 
     static resetRemovedChildTarget(tmodel, key, child) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
         if (!targetValue) {
             return;
@@ -1456,7 +1541,7 @@ class TargetUtil {
     }
 
     static isTargetUpdating(tmodel, key) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
         if (!targetValue) {
             return false;
@@ -1484,8 +1569,9 @@ class TargetUtil {
             return;
         }
 
-        if (tmodel.targets[key]) {
-            tmodel.targets[key].eventBatchable = false;
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        if (target) {
+            target.eventBatchable = false;
         }
     }
     

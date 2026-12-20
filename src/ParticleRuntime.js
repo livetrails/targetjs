@@ -413,6 +413,9 @@ class ParticleRuntime {
     }
 
     resumeActivationSequence(index, sequenceId) {
+        if (!Number.isInteger(index) || index < 0 || typeof sequenceId !== "string") {
+            return false;
+        }
         const state = this.tmodel.childRuntimeStates[index];
 
         if (!state) {
@@ -427,7 +430,10 @@ class ParticleRuntime {
 
         const currentTargetIndex = Math.max(...executions.map(execution => execution.targetIndex));
         const activationId = sequenceId.startsWith("activation:") ? sequenceId.slice("activation:".length) : sequenceId;
-        const activeTargets = this.activeTargets[index] ??= {};
+        if (!TargetUtil.isSafeTargetKey(activationId)) {
+            return false;
+        }
+        const activeTargets = TargetUtil.ensureChildTargetMap(this.activeTargets, index);
 
         const promise = Promise.all(executions.map(execution => this.resumeExecution(index, execution)))
             .then(results => {
@@ -461,6 +467,9 @@ class ParticleRuntime {
     }
 
     resumeMainProgram(index) {
+        if (!Number.isInteger(index) || index < 0 || !Object.hasOwn(this.tmodel.childRuntimeStates, index)) {
+            return;
+        }
         const state = this.tmodel.childRuntimeStates[index];
 
         if (this.disposed || !state || state.done || state.started) {
@@ -673,7 +682,7 @@ class ParticleRuntime {
     }
 
     start(index) {
-        if (this.disposed) {
+        if (this.disposed || !Number.isInteger(index) || index < 0 || !Object.hasOwn(this.tmodel.childRuntimeStates, index)) {
             return;
         }
                 

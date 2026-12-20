@@ -209,7 +209,10 @@ class TargetExecutor {
             originalTargetName, originalTModel) {
         // Each replacement gets a fresh object; late completions from the
         // previous owner are ignored even if the same property is reused.
-        const oldEpoch = child.targetValues[imperativeKey]?.epoch ?? 0;
+        if (!TargetUtil.isSafeTargetKey(imperativeKey) || child.targetValues === Object.prototype) {
+            return;
+        }
+        const oldEpoch = TargetUtil.getOwnTarget(child.targetValues, imperativeKey)?.epoch ?? 0;
         const targetValue = TargetUtil.emptyValue();
         targetValue.epoch = oldEpoch;
         child.targetValues[imperativeKey] = targetValue;
@@ -264,7 +267,7 @@ class TargetExecutor {
             { renderable = false } = {}) {
         const child = runtime.tmodel.childHandles[index];
         const state = runtime.tmodel.childRuntimeStates[index];
-        if (runtime.disposed || !child || !state || state.cancelled) {
+        if (runtime.disposed || !child || !state || state.cancelled || !TargetUtil.isSafeTargetKey(key)) {
             return;
         }
 
@@ -307,6 +310,9 @@ class TargetExecutor {
 
         const imperativeKey = execution.imperativeKey ?? runtimeTarget.imperativeKey ??
             `${runtimeTarget.targetName}+`;
+        if (!TargetUtil.isSafeTargetKey(imperativeKey)) {
+            return false;
+        }
         if (execution.segmentReady && execution.interval > 0) {
             execution.segmentStartTime = TUtil.now() - execution.step * execution.interval;
             execution.pausedAt = undefined;
@@ -331,6 +337,9 @@ class TargetExecutor {
     }
 
     static activateCompiledTarget(runtime, index, key) {
+        if (!Number.isInteger(index) || index < 0 || !TargetUtil.isSafeTargetKey(key)) {
+            return false;
+        }
         const state = runtime.tmodel.childRuntimeStates[index];
         const program = runtime.tmodel.childRuntimePrograms[index];
         if (runtime.disposed || !state || !program) {
@@ -348,7 +357,7 @@ class TargetExecutor {
 
         const activationId = `${runtimeTarget.key}-${++state.activationCount}`;
         const sequenceId = `activation:${activationId}`;
-        const activeTargets = runtime.activeTargets[index] ??= {};
+        const activeTargets = TargetUtil.ensureChildTargetMap(runtime.activeTargets, index);
 
         TargetUtil.reactivateCompiledChild(runtime.tmodel, state);
 
@@ -369,7 +378,8 @@ class TargetExecutor {
     }
 
     static prepareTarget(tmodel, key) {
-        if (tmodel.isExecuted(key)) {
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+        if (targetValue && tmodel.isExecuted(key)) {
 
             if (tmodel.getTargetCycles(key) > 1 && tmodel.getTargetCycle(key) < tmodel.getTargetCycles(key) - 1) {
                 tmodel.incrementTargetCycle(key);
@@ -379,14 +389,14 @@ class TargetExecutor {
             tmodel.resetTargetStep(key);
             tmodel.resetTargetInitialValue(key);
 
-            if (tmodel.targetValues[key]) {
-                tmodel.targetValues[key].onCompleteFired = false;
-            }
-
+            targetValue.onCompleteFired = false;
         }
     }
     
     static executeDeclarativeTarget(tmodel, key, { prepare = false, schedule = true } = {}) {
+        if (!TUtil.isDefined(TargetUtil.getOwnTarget(tmodel.targets, key))) {
+            return;
+        }
         return TargetUtil.withContext(tmodel, key, () => {
             if (prepare) {
                 TargetExecutor.prepareTarget(tmodel, key);
@@ -395,14 +405,18 @@ class TargetExecutor {
             const cleanKey = TargetUtil.getTargetName(key);
             tmodel.allTargetMap[cleanKey] = key;
             TargetExecutor.resolveTargetValue(tmodel, key);
-            TargetExecutor.updateTarget(tmodel, tmodel.targetValues[key], key, false, undefined, schedule);
+            const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+            if (targetValue) {
+                TargetExecutor.updateTarget(tmodel, targetValue, key, false, undefined, schedule);
+            }
         });
     }
     
     static assignImperativeTargetValue(tmodel, key, originalTargetName, originalTModel) {
-        tmodel.targetValues[key] ||= TargetUtil.emptyValue();
-
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.ensureTargetValue(tmodel, key);
+        if (!targetValue) {
+            return;
+        }
 
         targetValue.isImperative = true;
         targetValue.originalTargetName = originalTargetName;
@@ -439,11 +453,12 @@ class TargetExecutor {
     static _executeImperativeTarget(tmodel, key, value, steps, interval, easing, originalTargetName, originalTModel, cycles = 1, options = {}, snapUpdates) {
         let targetValue;
 
-        if (typeof key === 'string') {
-            const cleanKey = TargetUtil.getTargetName(key);
-            key = !key.endsWith('+') ? key + '+' : key;
-            tmodel.allTargetMap[cleanKey] = key;
+        if (!TargetUtil.isSafeTargetKey(key) || tmodel.targetValues === Object.prototype) {
+            return;
         }
+        const cleanKey = TargetUtil.getTargetName(key);
+        key = !key.endsWith('+') ? key + '+' : key;
+        tmodel.allTargetMap[cleanKey] = key;
 
         if (TargetParser.isListTarget(value)) {
             const vSteps = TUtil.isDefined(value.steps) ? value.steps : steps;
@@ -472,6 +487,9 @@ class TargetExecutor {
             const completeValue = TargetData.cssFunctionMap[key] ? { ...TargetData.cssFunctionMap[key], ...value } : value;
 
             Object.keys(completeValue).forEach(objectKey => {
+                if (!TargetUtil.isSafeTargetKey(objectKey)) {
+                    return;
+                }
                 let newValue = completeValue[objectKey];
                 let newSteps = steps;
                 let newInterval = interval;
@@ -623,6 +641,9 @@ class TargetExecutor {
     }
 
     static assignSingleTarget(targetValue, value, initialValue, steps, cycles, interval, easing) {
+        if (!targetValue || targetValue === Object.prototype) {
+            return;
+        }
         delete targetValue.valueList;
         delete targetValue.stepList;
         delete targetValue.intervalList;
@@ -643,7 +664,10 @@ class TargetExecutor {
     }
 
     static snapActualToTarget(tmodel, key, snapUpdates) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+        if (!targetValue) {
+            return;
+        }
         let newValue;
 
         if (Array.isArray(targetValue.valueList)) {
@@ -1116,17 +1140,22 @@ class TargetExecutor {
         return tmodel;
     }
 
-    static resolveTargetValue(tmodel, key, cycle = tmodel.getTargetCycle(key)) {
-        
-        if (TargetParser.isIntervalTarget(tmodel.targets[key]) && cycle === 1) {
+    static resolveTargetValue(tmodel, key, cycle) {
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+        if (!TUtil.isDefined(target)) {
             return;
-        } 
-        
-        const targetInitial = !tmodel.targetValues[key] && TUtil.isDefined(tmodel.targets[key].initialValue)
-            ? tmodel.targets[key].initialValue
+        }
+        if (cycle === undefined) {
+            cycle = tmodel.getTargetCycle(key);
+        }
+        if (TargetParser.isIntervalTarget(target) && cycle === 1) {
+            return;
+        }
+
+        const targetInitial = !TargetUtil.getOwnTarget(tmodel.targetValues, key) && TUtil.isDefined(target.initialValue)
+            ? target.initialValue
             : undefined;
 
-        const target = tmodel.targets[key];
         const isExplodeChildren = TargetParser.isExplodeChildrenTarget(key);
         const hasInstances = !isExplodeChildren && target && typeof target === "object" && TUtil.isDefined(target.instances);
         const instances = hasInstances ? TargetParser.getTargetInstances(tmodel, key, target, cycle) : 1;
@@ -1159,12 +1188,14 @@ class TargetExecutor {
         const newEasing   = valueArray[3];
         const newCycles   = valueArray[4] || 1;
 
-        const targetValue = tmodel.targetValues[key] || TargetUtil.emptyValue();
+        const targetValue = TargetUtil.ensureTargetValue(tmodel, key);
 
+        if (!targetValue) {
+            return;
+        }
         if (tmodel.isTargetPassiveLoop(key)) {
             targetValue.passiveDesiredValue = newValue;
         }
-        tmodel.targetValues[key] = targetValue;
         const easing = TUtil.isDefined(newEasing) ? newEasing : (TUtil.isDefined(tmodel.targets[key].easing) ? tmodel.targets[key].easing : undefined);
         let specialTarget;
         

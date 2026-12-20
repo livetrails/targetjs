@@ -362,6 +362,9 @@ class ParticleTModel extends TModel {
     }
 
     setChildTarget(index, key, target, steps, interval, easing) {
+        if (!Number.isInteger(index) || index < 0 || !TargetUtil.isSafeTargetKey(key)) {
+            return;
+        }
         const originalTargetName = TargetUtil.currentTargetName;
         const originalTModel = TargetUtil.currentTModel;
         const cleanKey = ParticleUtil.getTargetName(key);
@@ -380,11 +383,11 @@ class ParticleTModel extends TModel {
 
         // Collect imperative assignments issued synchronously by a sequential parent target.
         // TargetExecutor calls handleSpecialTarget() after evaluating the parent function.
-        if (originalTModel === this && typeof originalTargetName === "string" && originalTargetName.endsWith("$$") &&
-                this.targets[originalTargetName] && this.targetValues[originalTargetName]?.status !== "done") {
+        if (originalTModel === this && TargetUtil.isSafeTargetKey(originalTargetName) && originalTargetName.endsWith("$$") &&
+                TargetUtil.getOwnTarget(this.targets, originalTargetName) && this.targetValues[originalTargetName]?.status !== "done") {
             const targetName = TargetUtil.getTargetName(originalTargetName);
-            const targetValues = this.childTargetValues[targetName] ??= [];
-            const childTargets = targetValues[index] ??= {};
+            const targetValues = TargetUtil.getOwnTarget(this.childTargetValues, targetName) ?? (this.childTargetValues[targetName] = []);
+            const childTargets = TargetUtil.ensureChildTargetMap(targetValues, index);
             const specification = TargetParser.isTargetSpecObject(target) ? { ...target } : { value: target };
 
             if (specification.steps === undefined && steps !== undefined) {

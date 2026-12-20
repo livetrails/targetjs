@@ -24,7 +24,7 @@ class TargetManager {
     }
 
     applyTargetValue(tmodel, key) {
-        const target = tmodel.targets[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
 
         if (!TUtil.isDefined(target)) {
             tmodel.removeFromActiveTargets(key);
@@ -86,7 +86,7 @@ class TargetManager {
         let schedulePeriod = 0;
 
         for (const key of updatingList) {
-            if (ScheduleUtil.shouldPauseTarget(tmodel, key)) {
+            if (!TargetUtil.getOwnTarget(tmodel.targetValues, key) || ScheduleUtil.shouldPauseTarget(tmodel, key)) {
                 continue;
             }
 
@@ -254,23 +254,26 @@ class TargetManager {
     }
     
     fireOnStep(tmodel, key, step) {
-        const targetValue = tmodel.targetValues[key]; 
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
+        if (!targetValue) {
+            return;
+        }
         const theValue = tmodel.getTargetValue(key);
         const steps = tmodel.getTargetSteps(key);
-        const target = tmodel.targets[key];
+        const target = TargetUtil.getOwnTarget(tmodel.targets, key);
 
         tmodel.setLastUpdate(key);
         tmodel.setTargetMethodName(key, "value");
         
         const originalTargetName = targetValue.originalTargetName;
-        let originalTarget = tmodel.targets[originalTargetName];
+        let originalTarget = TargetUtil.getOwnTarget(tmodel.targets, originalTargetName);
         let originalTModel = tmodel;
 
         tmodel.setTargetMethodName(key, 'value');
 
         if (!originalTarget && originalTargetName) {
             originalTModel = this.findOriginalTModel(tmodel, originalTargetName);
-            originalTarget = originalTModel ? originalTModel.targets[originalTargetName] : null;
+            originalTarget = TargetUtil.getOwnTarget(originalTModel?.targets, originalTargetName);
         }
         
         let needsRefire = false;
@@ -311,7 +314,7 @@ class TargetManager {
     }
 
     fireOnEnd(tmodel, key) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
         
         if (!targetValue) {
             return;
@@ -321,12 +324,12 @@ class TargetManager {
         tmodel.setLastUpdate(key);  
         
         const originalTargetName = targetValue.originalTargetName;
-        let originalTarget = tmodel.targets[originalTargetName];
+        let originalTarget = TargetUtil.getOwnTarget(tmodel.targets, originalTargetName);
         let originalTModel = tmodel;
         
         if (!originalTarget && originalTargetName) {
             originalTModel = this.findOriginalTModel(tmodel, originalTargetName);
-            originalTarget = originalTModel ? originalTModel.targets[originalTargetName] : null;
+            originalTarget = TargetUtil.getOwnTarget(originalTModel?.targets, originalTargetName);
         }
 
         const newStatus = this.calculateTargetStatus(tmodel, key);
@@ -361,8 +364,9 @@ class TargetManager {
             
             TUtil.handleValueChange(tmodel, key);
 
-            if (typeof tmodel.targets[key]?.onStepsEnd === "function") {
-                tmodel.targets[key].onStepsEnd.call(tmodel, tmodel.getTargetCycle(key));
+            const target = TargetUtil.getOwnTarget(tmodel.targets, key);
+            if (typeof target?.onStepsEnd === "function") {
+                target.onStepsEnd.call(tmodel, tmodel.getTargetCycle(key));
                 tmodel.setTargetMethodName(key, "onStepsEnd");
             }
             
@@ -389,7 +393,7 @@ class TargetManager {
     }
 
     catchupTargetByElapsed(tmodel, key, { fireEnd = false } = {}) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
 
         if (!targetValue) {
             return { done: false };
@@ -473,7 +477,7 @@ class TargetManager {
     }
 
     setActualValue(tmodel, key) {
-        const targetValue = tmodel.targetValues[key];
+        const targetValue = TargetUtil.getOwnTarget(tmodel.targetValues, key);
         if (!targetValue) {
             return;
         }
