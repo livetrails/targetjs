@@ -440,7 +440,9 @@ class StateManager {
             if (model && resources && reuseResources !== false) {
                 boot.resources = new Set(resources.split(" "));
             }
-            return await this.restoreCheckpoint(snapshot, { build, bindings, definitions, reuseDom: true }, boot);
+            // Embedded metadata must never enter the string or markup importer.
+            return await this.restoreSnapshot(snapshot, { build, bindings, definitions, reuseDom: true },
+                { boot, appModel: model });
         } catch (error) {
             if (boot.committed) { throw error; }
             console.warn("TargetJS could not resume this page.", error);
@@ -460,32 +462,47 @@ class StateManager {
         }
     }
 
-    async restoreCheckpoint(source = "default", options, boot) {
-        const explicit = Object.hasOwn(options, "root");
-        if (explicit && !options.root) { throw new TypeError("A mounted root TModel is required."); }
-        let fragment, appModel = boot?.model;
+    async restoreCheckpoint(source = "default", options = {}) {
+        if (Object.hasOwn(options, "root") && !options.root) {
+            throw new TypeError("A mounted root TModel is required.");
+        }
         if (typeof source === "string" && !this.has(source, options)) {
             const text = source.trimStart();
             if (text.startsWith("<")) {
-                const parsed = StateSnapshot.parseHtml(text);
-                source = parsed.snapshot;
-                fragment = parsed.fragment;
-                // Keep the object originally returned by App() alive when
-                // restoring an exported page into the running application.
-                if (source.scopeOid === undefined) {
-                    const current = App.tmodelIdMap[source.appOid];
-                    if (current?.parent === tApp.tRoot) { appModel = current; }
-                }
+                const { snapshot, fragment } = StateSnapshot.parseHtml(text);
+                // Preserve the App object when importing a page into a running app.
+                const current = snapshot.scopeOid === undefined ? App.tmodelIdMap[snapshot.appOid] : undefined;
+                const appModel = current?.parent === tApp.tRoot ? current : undefined;
                 const { build, bindings, definitions } = App.snapshot ?? {};
-                options = { build, bindings, definitions, ...options };
-            } else if (text.startsWith("{")) {
+                return this.restoreSnapshot(snapshot, { build, bindings, definitions, ...options }, { fragment, appModel });
+            }
+            if (text.startsWith("{")) {
                 source = JSON.parse(text);
             }
         }
+
         const object = source && typeof source === "object";
         const local = !object || !!source.domTemplate?.content;
         const saved = object ? source : this.get(source, options);
         if (!saved) { return false; }
+
+        // Only a caller-supplied portable object can carry a separate HTML field.
+        let fragment;
+        if (!local) {
+            const html = Object.hasOwn(saved, "html") ? saved.html : undefined;
+            const reuseDom = options.reuseDom ?? html === undefined;
+            if (!reuseDom) {
+                fragment = StateSnapshot.parseMarkup(html);
+                if (fragment.querySelector("script")) {
+                    throw new TypeError("TargetJS snapshot: invalid HTML fragment");
+                }
+            }
+        }
+        return this.restoreSnapshot(saved, options, { local, fragment });
+    }
+
+    async restoreSnapshot(saved, options, { local = false, fragment, appModel, boot }) {
+        const explicit = Object.hasOwn(options, "root");
         const scoped = saved.scopeOid !== undefined;
         if (explicit && !scoped) { throw new Error("A full page snapshot cannot be restored into one model."); }
         const model = scoped ? options.root ?? App.tmodelIdMap[saved.scopeOid] : tApp.tRoot;
@@ -503,28 +520,21 @@ class StateManager {
         }
 
         const root = scoped ? this.getScope(model).element : TModelUtil.getRootDom().getElement();
-        const reuseDom = options.reuseDom ?? (!fragment && source.html === undefined);
+        const reuseDom = options.reuseDom ?? !fragment;
         if (reuseDom) {
             fragment = undefined;
-        } else if (!fragment) {
-            if (typeof source.html !== "string") {
-                throw new TypeError("Missing snapshot HTML. Mount the markup and use reuseDom.");
-            }
-            const template = document.createElement("template");
-            template.innerHTML = source.html;
-            fragment = template.content;
         }
 
         // All external data and image checks run before disturbing the page.
         let clients;
-        const recover = boot?.model ? async (saved, slots, missing) => {
-            clients = await recoverStartupCallbacks(appModel, saved, slots, missing, boot.resources);
+        const recover = boot?.model ? async (data, slots, missing) => {
+            clients = await recoverStartupCallbacks(appModel, data, slots, missing, boot.resources);
             return clients;
         } : undefined;
-        const checkpoint = await StateSnapshot.decode(source, fragment ?? root, Easing, model,
+        const checkpoint = await StateSnapshot.decode(saved, fragment ?? root, Easing, model,
             appModel ? { ...options, bootstrapApp: appModel } : options, recover);
         try {
-            await StateSnapshot.prepareGpuRestore(checkpoint, source, TUtil);
+            await StateSnapshot.prepareGpuRestore(checkpoint, saved, TUtil);
             const restoreOptions = { portable: true, reuseDom, fragment, appModel, clients, startup: !!boot?.model };
             if (boot) { boot.committed = true; }
             if (scoped) { return await this.applyScopedCheckpoint(model, checkpoint, restoreOptions); }

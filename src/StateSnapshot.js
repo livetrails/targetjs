@@ -1244,18 +1244,27 @@ class StateSnapshot {
 
     static readEmbedded(script, scoped = false) {
         const snapshot = JSON.parse(script.textContent);
-        check(snapshot?.format === FORMAT && (snapshot.scopeOid !== undefined) === scoped &&
+        check(plain(snapshot) && snapshot.format === FORMAT && (snapshot.scopeOid !== undefined) === scoped &&
             !Object.hasOwn(snapshot, "html") && !Object.hasOwn(snapshot, "domTemplate"),
             "invalid embedded page");
         return snapshot;
     }
 
+    // Only explicit imports of trusted TargetJS exports may supply markup.
+    // Embedded JSON is data only and always uses the existing page.
+    static parseMarkup(html) {
+        if (typeof html !== "string") {
+            throw new TypeError("Missing snapshot HTML. Mount the markup and use reuseDom.");
+        }
+        const template = document.createElement("template");
+        template.innerHTML = html;
+        return template.content;
+    }
+
     // Parse the returned string offscreen. Reuse the parsed children during
     // restore, leaving the live page untouched until all checks have passed.
     static parseHtml(text) {
-        const template = document.createElement("template");
-        template.innerHTML = text;
-        const content = template.content;
+        const content = StateSnapshot.parseMarkup(text);
         const [mount, script] = content.children;
         check(content.children.length === 2 &&
             Array.from(content.childNodes).every(n => n.nodeType === 1 || (n.nodeType === 3 && !n.textContent.trim())) &&

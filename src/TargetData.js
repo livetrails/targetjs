@@ -615,8 +615,12 @@ class TargetData {
 
     static toCanonicalKey(key) {
         const k = String(key);
-        const suffix = k.match(/\$+$/)?.[0] ?? '';
-        const base = k.slice(0, k.length - suffix.length);
+        let end = k.length;
+        while (end > 0 && k[end - 1] === '$') {
+            end--;
+        }
+        const base = k.slice(0, end);
+        const suffix = k.slice(end);
 
         return (TargetData.attributesToTargets[base.toLowerCase()] ?? base) + suffix;
     }

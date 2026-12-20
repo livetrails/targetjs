@@ -96,20 +96,56 @@ class HtmlToCanvas {
         }
     }
 
+    // Canvas can draw the first URL in a layered background. GPU textures
+    // require a single complete url() so other layers can fall back to DOM.
+    static getBackgroundImageUrl(value, allowLayers = false) {
+        if (typeof value !== "string") {
+            return;
+        }
+
+        const text = value.trim();
+        const start = allowLayers ? text.search(/\burl\(/i) : text.search(/^url\(/i);
+        if (start < 0) {
+            return;
+        }
+
+        let i = start + 4;
+        while (i < text.length && /\s/.test(text[i])) {
+            i++;
+        }
+        const quote = text[i] === '"' || text[i] === "'" ? text[i++] : "";
+        const from = i;
+        while (i < text.length && text[i] !== (quote || ")")) {
+            if (text[i] === "\\") {
+                i++;
+            } else if (!quote && (text[i] === "(" || text[i] === "'" || text[i] === '"')) {
+                return;
+            }
+            i++;
+        }
+        if (i >= text.length) {
+            return;
+        }
+
+        const url = text.slice(from, i).trim();
+        if (quote) {
+            i++;
+            while (i < text.length && /\s/.test(text[i])) {
+                i++;
+            }
+        }
+        if (text[i] === ")" && (allowLayers || i === text.length - 1)) {
+            return url || undefined;
+        }
+    }
+
     static async drawBackgroundImage(context, style, x, y, width, height) {
-        const backgroundImage = style.backgroundImage;
-
-        if (!backgroundImage || backgroundImage === "none") {
+        const url = HtmlToCanvas.getBackgroundImageUrl(style.backgroundImage, true);
+        if (!url) {
             return;
         }
 
-        const match = backgroundImage.match(/url\((['"]?)(.*?)\1\)/);
-
-        if (!match?.[2]) {
-            return;
-        }
-
-        const image = await HtmlToCanvas.loadBackgroundImage(match[2]);
+        const image = await HtmlToCanvas.loadBackgroundImage(url);
 
         if (!image) {
             return;

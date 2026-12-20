@@ -516,7 +516,7 @@ class TModelUtil {
         }
 
         const str = value.trim();
-        const single = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(str);
+        const dimension = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|%)$/i;
 
         const convert = (term) => {
             const number = parseFloat(term);
@@ -531,7 +531,7 @@ class TModelUtil {
             return number;
         };
 
-        if (single) {
+        if (dimension.test(str)) {
             return convert(str);
         }
 
@@ -542,9 +542,10 @@ class TModelUtil {
         }
 
         const expression = calc[1].replace(/\s+/g, '');
-        const terms = expression.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px)/gi);
+        // Keep each sign with its term. Validate the whole term once.
+        const terms = expression.split(/(?=[+-])/);
 
-        if (!terms || terms.join('') !== expression || terms.slice(1).some(term => !/^[+-]/.test(term))) {
+        if (!terms.every(term => dimension.test(term))) {
             throw new Error(`Unsupported calc expression: ${value}`);
         }
 

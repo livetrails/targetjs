@@ -2,6 +2,7 @@
 import { ColorUtil } from "./ColorUtil.js";
 import { ParticleRenderer3D } from "./ParticleRenderer3D.js";
 import { TUtil } from "./TUtil.js";
+import { HtmlToCanvas } from "./HtmlToCanvas.js";
 
 /**
  * It renders GPU-backed children using WebGPU.
@@ -702,11 +703,7 @@ class ParticleRenderer {
     }
 
     static getBackgroundImageUrl(value) {
-        if (typeof value !== 'string') {
-            return;
-        }
-        const match = /^url\(\s*(?:["'](.*)["']|([^)]*))\s*\)$/i.exec(value.trim());
-        return (match?.[1] ?? match?.[2])?.trim() || undefined;
+        return HtmlToCanvas.getBackgroundImageUrl(value);
     }
 
     // Load decoded DOM images into real GPU textures. A failed CORS/upload
