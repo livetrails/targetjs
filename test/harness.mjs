@@ -1,0 +1,127 @@
+import { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+
+let browser;
+before(async () => {
+    browser = await chromium.launch({
+        executablePath: process.env.TARGETJS_CHROMIUM || undefined,
+        // Linux CI has no physical GPU. Chromium's Vulkan backend can use SwiftShader.
+        args: process.platform === "linux" ? [
+            "--enable-unsafe-webgpu", "--use-angle=swiftshader", "--use-vulkan=swiftshader",
+            "--enable-features=Vulkan", "--disable-vulkan-surface"
+        ] : ["--enable-unsafe-webgpu"]
+    });
+});
+after(async () => browser?.close());
+
+// Each test loads the source modules in a fresh, secure localhost context.
+// No HTTP server, network access, framework mocks or shared target state.
+async function serve(route) {
+    const { origin, pathname } = new URL(route.request().url());
+    if (origin !== "http://localhost") return route.abort();
+    if (pathname === "/") {
+        return route.fulfill({
+            contentType: "text/html",
+            body: '<!doctype html><div id="tgjs-root"></div>'
+        });
+    }
+    if (!/^\/src\/[\w$]+\.js$/.test(pathname)) return route.abort();
+    return route.fulfill({
+        contentType: "text/javascript",
+        path: fileURLToPath(new URL(".." + pathname, import.meta.url))
+    });
+}
+
+async function setup(renderer) {
+    const api = await import("/src/index.js");
+    await api.App.ready;
+    if (renderer !== "dom" && !api.TUtil.webGpuAvailable) {
+        throw new Error("WebGPU unavailable. GPU tests require a WebGPU adapter.");
+    }
+    const trace = [];
+    window.scene = {
+        api, trace,
+        record(...entry) { trace.push(entry); },
+        animation(from, to, steps) { return { value: [from, to], steps, interval: 12 }; },
+        children(instances, targets = () => ({})) {
+            return {
+                renderer, instances,
+                value(i) {
+                    return {
+                        width: 32, height: 32, backgroundColor: "crimson",
+                        x: 0, y: i * 40, ...targets(i)
+                    };
+                }
+            };
+        },
+        mount(definition) {
+            // Select the model type only after WebGPU detection has completed.
+            this.root = api.App({ width: 400, height: 300, ...definition });
+            api.getRunScheduler().schedule(0, "sequence-test");
+        }
+    };
+}
+
+async function results(hosts) {
+    const { root, api, trace } = window.scene;
+    const renderers = {};
+    for (const [name, expected] of Object.entries(hosts)) {
+        const host = name ? root.getChild(name) : root;
+        const children = host.getChildren();
+        if (!children.length) throw new Error("No children in " + host.oid);
+        if (expected === "gpu") {
+            const layer = host.particleRenderer;
+            await layer?.device?.queue.onSubmittedWorkDone();
+            if (host instanceof api.ParticleTModel && children.every(c => c instanceof api.ParticleChild) &&
+                layer?.context instanceof GPUCanvasContext && layer.canvas.isConnected &&
+                layer.particleCount > 0 && !layer.failed && !api.TUtil.webGpuDeviceFailed) {
+                renderers[name] = "gpu";
+            }
+        } else if (children.every(c => c instanceof api.TModel && c.$dom?.element?.isConnected)) {
+            renderers[name] = "dom";
+        }
+    }
+    window.scene.afterIdle?.(root);
+    return { trace, renderers };
+}
+
+export async function run(t, renderer, scenario, hosts = { "": renderer }) {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.stack || error.message));
+    page.on("console", message => {
+        if (message.type() === "error") errors.push(message.text());
+    });
+    await page.route("**/*", serve);
+    await page.goto("http://localhost/");
+    await page.evaluate(setup, renderer);
+    await page.evaluate(scenario);
+    try {
+        // Timers only bound a stall. Every ordering assertion uses values captured
+        // inside the actual target callbacks, before later frames can hide a race.
+        await page.waitForFunction(expected => {
+            const { trace, root } = window.scene;
+            if (!trace.some(([key]) => key === "finish") || !root.isComplete()) return false;
+            return Object.entries(expected).every(([name, mode]) => {
+                if (mode !== "gpu") return true;
+                const layer = (name ? root.getChild(name) : root)?.particleRenderer;
+                if (!layer || layer.failed) throw new Error("Expected a live GPU layer for " + (name || root.oid));
+                return layer.context && layer.particleCount > 0;
+            });
+        }, hosts, { timeout: 8000 });
+    } catch (error) {
+        const state = await page.evaluate(() => {
+            const { trace, root, api } = window.scene;
+            return { trace, blockers: api.TargetUtil.getCompletionBlockers(root).map(b => b.name),
+                status: Object.fromEntries(Object.entries(root.targetValues).map(([k, v]) => [k, v.status])) };
+        });
+        assert.fail(JSON.stringify({ ...state, errors, message: error.message }));
+    }
+    const result = await page.evaluate(results, hosts);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(result.renderers, hosts, "Expected live DOM elements or a working WebGPU canvas");
+    return result.trace;
+}

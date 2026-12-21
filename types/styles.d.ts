@@ -89,7 +89,14 @@ export type AsyncStyleTargetName =
   | "userSelect"
   | "outline"
   | "backfaceVisibility"
-  | "filter";
+  | "filter"
+  | "depth"
+  | "pointerEvents"
+  | "backgroundPosition"
+  | "backgroundRepeat"
+  | "whiteSpace"
+  | "touchAction"
+  | "overscrollBehavior";
 
 export type StyleTargetName =
   | TransformTargetName
