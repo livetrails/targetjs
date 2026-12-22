@@ -439,6 +439,10 @@ class TModelManager {
         }
         for (const parent of parents) {
             TargetUtil.releaseChildReferences(parent, child => members.has(child));
+            // A removed child can no longer notify its waiting parent.
+            if (parent.pendingTargets?.size && !members.has(parent) && parent.exists()) {
+                getLocationManager().retryPendingTargets(parent);
+            }
         }
     }
 
@@ -836,6 +840,12 @@ class TModelManager {
             
             TModelUtil.fixStyle(tmodel);
             TModelUtil.fixAsyncStyle(tmodel);
+
+            // Layout can finish before the scroller has a DOM. Publish its
+            // full range now, before a scroll can be clamped to mounted rows.
+            if (!tmodel.gpuChildrenEnabled && tmodel.allChildrenList.length) {
+                TModelUtil.syncScrollExtent(tmodel);
+            }
         }
         
         for (const tmodel of domReady) {

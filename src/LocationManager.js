@@ -565,10 +565,29 @@ class LocationManager {
     }
 
     calculateVisibility(tmodel) {
-        const previousVisible = tmodel.visibilityStatus?.isVisible;
+        const previous = tmodel.visibilityStatus;
+        const previousVisible = previous?.isVisible;
         const wasVisible = previousVisible ?? tmodel.isVisible();
 
         tmodel.calcVisibility();
+
+        // A percentage (including calc) can resolve to a new pixel size
+        // without the target string changing. Reuse the measured dimensions.
+        const current = tmodel.visibilityStatus;
+        if (previous && current && previous !== current) {
+            const { width, height } = tmodel.actualValues;
+            const changedWidth = previous.width !== current.width && typeof width === 'string' && width.includes('%');
+            const changedHeight = previous.height !== current.height && typeof height === 'string' && height.includes('%');
+            if (changedWidth || changedHeight) {
+                const now = TUtil.now();
+                if (changedWidth) { tmodel.domWidthTimestamp = now; }
+                if (changedHeight) { tmodel.domHeightTimestamp = now; }
+                VisibilityUtil.geometryChanged(tmodel);
+                if (tmodel.hasChildren()) {
+                    tmodel.visibilityDirty = true;
+                }
+            }
+        }
 
         const nowVisible = tmodel.isVisible();
 

@@ -114,6 +114,57 @@ export async function openScene(t, renderer = "dom", { hasTouch = false, html, e
 export async function run(t, renderer, scenario, hosts = { "": renderer }) {
     const page = await openScene(t, renderer);
     await page.evaluate(scenario);
+    return finishScene(page, hosts);
+}
+
+// For scenes that animate each child's x from zero to a positive value.
+// A busy browser can skip every frame between start and finish in real time.
+export async function runSampledX(t, renderer, scenario) {
+    const page = await openScene(t, renderer);
+    const moved = () => {
+        const children = window.scene.root.getChildren();
+        return children.length > 0 && children.every(child => child.getX() > 0);
+    };
+
+    if (renderer === "gpu") {
+        // Playwright advances performance.now() and requestAnimationFrame together.
+        // GPU setup is asynchronous, so advance until the children actually move.
+        await page.clock.install();
+        // Jump to a fixed point before mounting. This advances only virtual time.
+        await page.clock.pauseAt(Date.now() + 60_000);
+        await page.evaluate(scenario);
+        const deadline = Date.now() + 8000;
+        do {
+            await page.clock.runFor(64);
+            if (await page.evaluate(moved)) break;
+            assert.ok(Date.now() < deadline, "GPU children never started moving");
+        } while (true);
+        await page.clock.resume();
+    } else {
+        // Native Web Animations have their own clock. Seek each effect and
+        // let TargetJS's normal frame poller observe it before resuming.
+        const clock = await page.context().newCDPSession(page);
+        await clock.send("Animation.enable");
+        await clock.send("Animation.setPlaybackRate", { playbackRate: 0 });
+        await page.evaluate(scenario);
+        await page.waitForFunction(() => {
+            const children = window.scene.root.getChildren();
+            return children.length > 0 && children.every(child => child.$dom?.element?.getAnimations().length);
+        });
+        await page.evaluate(() => {
+            for (const child of window.scene.root.getChildren()) {
+                for (const anim of child.$dom.element.getAnimations()) {
+                    anim.currentTime = anim.effect.getTiming().duration / 2;
+                }
+            }
+        });
+        await page.waitForFunction(moved);
+        await clock.send("Animation.setPlaybackRate", { playbackRate: 1 });
+    }
+    return finishScene(page, { "": renderer });
+}
+
+async function finishScene(page, hosts) {
     try {
         // Timers only bound a stall. Every ordering assertion uses values captured
         // inside the actual target callbacks, before later frames can hide a race.

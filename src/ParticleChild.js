@@ -169,7 +169,9 @@ class ParticleChild {
 
     clearAnimatingChildren() {}
 
-    cancelAnimation() {}
+    cancelAnimation({ mode = "hold" } = {}) {
+        return this.gpuOwner?.particleRuntime?.cancelChildAnimation(this, mode) ?? false;
+    }
 
     hasEventDirty() {
         return false;

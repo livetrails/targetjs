@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { run } from "./harness.mjs";
+import { run, runSampledX } from "./harness.mjs";
 
 for (const renderer of ["dom", "gpu"]) {
     test(renderer + " | $ observes intermediate values and $$ sees the final one", async t => {
-        const trace = await run(t, renderer, () => {
+        const trace = await runSampledX(t, renderer, () => {
             const { children, record, animation } = window.scene;
             window.scene.mount({
                 addChildren: children(1, () => ({
@@ -24,7 +24,7 @@ for (const renderer of ["dom", "gpu"]) {
     });
 
     test(renderer + " | chained $ targets derive values independently for each child", async t => {
-        const trace = await run(t, renderer, () => {
+        const trace = await runSampledX(t, renderer, () => {
             const { children, record, animation } = window.scene;
             window.scene.mount({
                 addChildren: children(2, i => ({

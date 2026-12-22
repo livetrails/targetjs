@@ -25,6 +25,14 @@ class AnimationUtil {
                 targetValue.epoch === record.targetValueEpoch;
     }
     
+    static retireInterruptedTarget(tmodel, key) {
+        // A replacement releases the old dependency without reporting that
+        // the superseded animation reached its destination.
+        tmodel.targetValues[key].onCompleteFired = true;
+        tmodel.setTargetStatus(key, 'done');
+        TargetUtil.shouldActivateNextTarget(tmodel, key);
+    }
+
     static overrideAnimatedKeyWithSnap(tmodel, keys, values) {
         const keyList = Array.isArray(keys) ? keys : [keys];
         const valueList = Array.isArray(values) ? values : [values];
@@ -617,7 +625,11 @@ class AnimationUtil {
                     oldTarget.valuePointer = oldTarget.valueList.length;
                 }
 
-                getTargetManager().fireOnEnd(tmodel, oldKey);
+                if (!oldTarget.isImperative && targetValue.isImperative) {
+                    AnimationUtil.retireInterruptedTarget(tmodel, oldKey);
+                } else {
+                    getTargetManager().fireOnEnd(tmodel, oldKey);
+                }
             }
 
             if (replacedExistingKey) {

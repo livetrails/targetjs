@@ -646,6 +646,13 @@ class AnimationManager {
             const animations = new Set();
             for (const record of records) {
                 if (record.status !== "detached") {
+                    // An explicit finish bypasses the samples that normally
+                    // advance the cycle counter. Do not restart a later cycle.
+                    const key = record.originalKey;
+                    const targetValue = tmodel.targetValues[key];
+                    if (AnimationUtil.isCurrentRecord(record) && !targetValue.isImperative && targetValue.cycles > 1) {
+                        targetValue.cycle = targetValue.cycles - 1;
+                    }
                     record.status = "done";
                     animations.add(record.anim);
                 }
@@ -824,7 +831,11 @@ class AnimationManager {
                 tmodel.removeFromAnimatingMap(oldOriginal);
                 oldRec.status = 'done';
 
-                oldRec.hooks.fireOnEnd(tmodel, oldOriginal);
+                if (!tmodel.isTargetImperative(oldOriginal) && [...newSet].some(key => tmodel.isTargetImperative(key))) {
+                    AnimationUtil.retireInterruptedTarget(tmodel, oldOriginal);
+                } else {
+                    oldRec.hooks.fireOnEnd(tmodel, oldOriginal);
+                }
             }
         }
     }
@@ -850,6 +861,9 @@ class AnimationManager {
                 const oldFrame = { keyTime: frame.keyTime, tfMap: {}, styleMap: {}, keyMeta: new Map() };
 
                 for (const key of oldCleanKeys) {
+                    // Trailing holds were generated to fill the old shared
+                    // effect. Let the new batch rebuild them for its duration.
+                    if (frame.keyTime > 0 && frame.keyMeta?.get(key)?.done) { continue; }
                     if (TUtil.isDefined(frame.tfMap[key])) {
                         oldFrame.tfMap[key] = frame.tfMap[key];
                     }

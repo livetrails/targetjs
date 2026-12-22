@@ -506,13 +506,11 @@ class TargetData {
             const parentLast = parent ? parent.getDimLastUpdate() : 0;
             const resizeLastUpdate = Math.max(resizeLast, parentLast);
 
-            if (!resizeLastUpdate) {
-                return false;
-            }
-
+            // Zero is the baseline for a fresh window with no previous resize.
+            // Record it on mount so the first actual size change is delivered.
             if (tmodel.lastResizeHandledTime === undefined) {
-               tmodel.lastResizeHandledTime = resizeLastUpdate;
-               return false;
+                tmodel.lastResizeHandledTime = resizeLastUpdate;
+                return false;
             }
 
             if ((tmodel.lastResizeHandledTime ?? 0) >= resizeLastUpdate) {

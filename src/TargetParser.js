@@ -312,6 +312,12 @@ static isObjectTarget(key, value) {
 
         const resolveMaybeFn = (v, ...args) => (typeof v === "function" ? v.call(tmodel, ...args) : v);
                        
+        // A lightweight GPU group has no previous cycle counter while its
+        // initial value is being parsed. Only dynamic counts need that input.
+        const resolveCycles = count => typeof count === "function"
+            ? count.call(tmodel, cycle, tmodel.getTargetCycles?.(key) ?? 1)
+            : count ?? 1;
+
         function parseVSCArray(arr) {
             // If not a directive array, treat as "value only"
             if (valueOnly || !TargetParser.isValueStepsCycleArray(arr)) {
@@ -351,9 +357,7 @@ static isObjectTarget(key, value) {
                     steps = TUtil.isDefined(target.steps) ? resolveMaybeFn(target.steps, cycle) : 0;
                     interval = TUtil.isDefined(target.interval) ? resolveMaybeFn(target.interval, cycle) : 8;
                     easing = TUtil.isDefined(target.easing) ? resolveMaybeFn(target.easing, cycle) : easing;
-                    cycles = TUtil.isDefined(target.cycles)
-                        ? resolveMaybeFn(target.cycles, cycle, tmodel.getTargetCycles(key))
-                        : 1;               
+                    cycles = resolveCycles(target.cycles);
 
                     return [value, steps, interval, easing, cycles];
                 } else if (typeof valueResult === 'object' && TUtil.isDefined(valueResult.value) && TUtil.isDefined(valueResult.steps)) {
@@ -374,9 +378,7 @@ static isObjectTarget(key, value) {
                         ? resolveMaybeFn(target.easing, cycle)
                         : easing; // keep prior easing if not supplied
 
-                cycles = TUtil.isDefined(target.cycles)
-                        ? resolveMaybeFn(target.cycles, cycle, tmodel.getTargetCycles(key))
-                        : 1;
+                cycles = resolveCycles(target.cycles);
 
                 return Array.isArray(value) ? getValue(value) : [value, steps, interval, easing, cycles];
             }

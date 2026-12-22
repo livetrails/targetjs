@@ -1,4 +1,4 @@
-import { TModel, type ModelNode, type TargetValue } from "./tmodel.js";
+import { TModel, type CancelOptions, type ModelNode, type TargetValue } from "./tmodel.js";
 import type { CanvasCapture } from "./dom.js";
 import type { CompletionScope, ImperativeTiming, Renderer, TargetDefinition } from "./core.js";
 
@@ -21,7 +21,7 @@ export class ParticleChild {
   addChild(definition: TargetDefinition, name?: string): ParticleChild | undefined;
   removeChild(child: ParticleChild): ParticleTModel;
   activateTarget(key: string): this;
-  cancelAnimation(): void;
+  cancelAnimation(options?: CancelOptions): boolean;
 }
 
 export class ParticleTModel extends TModel {

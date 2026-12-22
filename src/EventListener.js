@@ -898,8 +898,17 @@ class EventListener {
     }
 
     resizeRoot() {
-        TargetExecutor.executeDeclarativeTarget(tRoot(), 'screenWidth');
-        TargetExecutor.executeDeclarativeTarget(tRoot(), 'screenHeight');
+        const root = tRoot();
+        const width = root.val('screenWidth');
+        const height = root.val('screenHeight');
+        TargetExecutor.executeDeclarativeTarget(root, 'screenWidth');
+        TargetExecutor.executeDeclarativeTarget(root, 'screenHeight');
+
+        // Fixed-size branches also depend on the screen clip, even when
+        // no model in the branch declares an onResize handler.
+        if (width !== root.val('screenWidth') || height !== root.val('screenHeight')) {
+            root.visibilityDirty = true;
+        }
     }
 
     preventDefault(tmodel, eventName) {

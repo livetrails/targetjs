@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openScene, run } from "./harness.mjs";
+import { openScene, run, runSampledX } from "./harness.mjs";
 
 for (const renderer of ["dom", "gpu"]) {
     test(renderer + " | child onComplete runs exactly once before its $$ continuation", async t => {
@@ -21,7 +21,7 @@ for (const renderer of ["dom", "gpu"]) {
     });
 
     test(renderer + " | child onValueChange receives current and previous values", async t => {
-        const trace = await run(t, renderer, () => {
+        const trace = await runSampledX(t, renderer, () => {
             const { children, record, animation } = window.scene;
             window.scene.mount({
                 addChildren: children(1, () => ({
@@ -44,7 +44,7 @@ for (const renderer of ["dom", "gpu"]) {
     });
 
     test(renderer + " | child onUpdate identifies the model and property being animated", async t => {
-        const trace = await run(t, renderer, () => {
+        const trace = await runSampledX(t, renderer, () => {
             const { children, record, animation } = window.scene;
             window.scene.mount({
                 addChildren: children(1, () => ({
@@ -66,6 +66,11 @@ for (const renderer of ["dom", "gpu"]) {
 for (const key of ["x", "x$$"]) {
     test("dom | " + key + " reports each changed value even when frames share a step", async t => {
         const page = await openScene(t);
+        // Freeze native time before mounting. With a busy runner step 1 can
+        // otherwise fire before pause(), and clearing the trace cannot undo it.
+        const clock = await page.context().newCDPSession(page);
+        await clock.send("Animation.enable");
+        await clock.send("Animation.setPlaybackRate", { playbackRate: 0 });
         await page.evaluate(key => {
             const { children, record } = window.scene;
             window.scene.mount({
@@ -102,6 +107,7 @@ for (const key of ["x", "x$$"]) {
             anim.finish();
             return updates;
         }, key);
+        await clock.send("Animation.setPlaybackRate", { playbackRate: 1 });
         await page.waitForFunction(() => window.scene.trace.some(([name]) => name === "finish"));
         const trace = await page.evaluate(() => window.scene.trace.filter(([name]) => name !== "update"));
         assert.deepEqual(trace, [

@@ -773,6 +773,58 @@ class ParticleRuntime {
         }
     }
 
+    cancelChildAnimation(child, mode) {
+        if (this.disposed || !child.exists()) { return false; }
+
+        // Snapshot this child's records only. A final value callback may start
+        // another animation, remove a sibling or even remove this child.
+        const groups = this.groupAnimations.get(child);
+        const state = this.tmodel.childRuntimeStates[child.index];
+        const executions = child.isGpuGroup
+            ? Array.from(groups?.values() ?? [], record => record.execution)
+            : Object.values(state?.executions ?? {});
+        let changed = false;
+        for (const execution of executions) {
+            if (!this.activeRenderExecutions.has(execution) || !child.exists()) { continue; }
+            changed = true;
+            const key = execution.targetName;
+            if (mode === "resume") {
+                // GPU values already reflect the last painted step. Rebase the
+                // clock from that step on the next tick, preserving easing.
+                execution.segmentStartTime = 0;
+                execution.pausedAt = undefined;
+                this.requestAnimationFrame();
+            } else if (mode === "finish") {
+                this.activeRenderExecutions.delete(execution);
+                const owner = child.isGpuGroup ? groups.get(key) : this.propertyOwners.get(state)?.get(key);
+                if (owner) { owner.finished = true; }
+                execution.segmentIndex = execution.values.length - 2;
+                execution.step = execution.steps;
+                const resolve = execution.resolve;
+                execution.resolve = undefined;
+                try {
+                    const updated = this.setExecutionValue(child.index, execution, execution.values.at(-1));
+                    if (updated && execution.kind === "render") {
+                        if (ParticleUtil.affectsChildFlowLayout(key)) { this.tmodel.invalidateLayout(); }
+                        this.tmodel.requestParticleRender();
+                    }
+                } finally {
+                    // Use the normal completion path, including imperative waiters.
+                    resolve?.();
+                }
+            } else if (child.isGpuGroup) {
+                this.cancelGroupTarget(child, key);
+            } else {
+                this.cancelPropertyExecutions(child.index, key);
+                if (!execution.imperativeKey) {
+                    delete state.loopTargets?.[execution.targetIndex];
+                    delete state.blockedLoops?.[execution.targetIndex];
+                }
+            }
+        }
+        return changed;
+    }
+
     cancelPropertyExecutions(index, key, sequenceId, targetIndex) {
         const state = this.tmodel.childRuntimeStates[index];
         const child = this.tmodel.childHandles[index];
@@ -1683,6 +1735,7 @@ class ParticleRuntime {
                     }
                     record.execution = execution;
                     await this.animateExecution(-1, execution);
+                    if (record.finished) { return !record.cancelled && !this.disposed && group.exists(); }
                 }
             }
 

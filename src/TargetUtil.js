@@ -1354,6 +1354,11 @@ class TargetUtil {
         if (tmodel.hasAnimatingTargets()) {
             tmodel.cancelAnimation({ mode: "hold", commitStyle: false });
         }
+        // A detached subtree won't get a layout pass to release its entries
+        // from the ancestor and bracket maps.
+        if (tmodel.dirtyLayout) {
+            tmodel.removeLayoutDirty(tmodel, Object.keys(tmodel.dirtyLayout.oids));
+        }
         tmodel.updatingTargetList.length = 0;
         tmodel.activeTargetList.length = 0;
         tmodel.animatingMap?.clear();

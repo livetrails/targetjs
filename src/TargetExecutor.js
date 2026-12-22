@@ -188,6 +188,7 @@ class TargetExecutor {
                     return false;
                 }
 
+                if (ownership.finished) { break; }
                 const completedCycles = (state.targetCycles[cycleKey] || 0) + 1;
                 const cycles = runtime.getTargetCycles(runtimeTarget, child, completedCycles - 1);
                 if (completedCycles >= cycles) {
@@ -214,7 +215,7 @@ class TargetExecutor {
                 }
                 if (isCancelled()) { return false; }
             }
-            if (!sequenceId.startsWith("imperative:") && runtime.isTargetInLoop(runtimeTarget, child)) {
+            if (!ownership.finished && !sequenceId.startsWith("imperative:") && runtime.isTargetInLoop(runtimeTarget, child)) {
                 runtime.queueLoop(child.index, targetIndex);
             } else if (automaticLoop) {
                 delete state.loopTargets[targetIndex];
