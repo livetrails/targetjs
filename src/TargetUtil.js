@@ -98,10 +98,12 @@ class TargetUtil {
     }
 
     // Scope the synchronous execution context; nested calls restore their caller's context.
-    static withContext(tmodel, key, run) {
+    static withContext(tmodel, key, run, callback) {
         const previousTargetName = TargetUtil.currentTargetName;
         const previousTModel = TargetUtil.currentTModel;
+        const previousCallback = TargetUtil.currentCallback;
 
+        TargetUtil.currentCallback = callback;
         TargetUtil.currentTargetName = key;
         TargetUtil.currentTModel = tmodel;
 
@@ -110,6 +112,7 @@ class TargetUtil {
         } finally {
             TargetUtil.currentTargetName = previousTargetName;
             TargetUtil.currentTModel = previousTModel;
+            TargetUtil.currentCallback = previousCallback;
         }
     }
 
@@ -159,6 +162,10 @@ class TargetUtil {
                 const names = tmodel.originalTargetNames;
                 for (let i = keyIndex + 1; i < names.length; i++) {
                     const name = names[i];
+                    // A manually activated chain owns its own continuation.
+                    if (!name.endsWith('$') && (name.startsWith('_') || tmodel.targets[name]?.active === false)) {
+                        break;
+                    }
                     if (name.endsWith("$$")) {
                         nextTarget = name;
                         break;
@@ -202,7 +209,7 @@ class TargetUtil {
                     return result;
                 };
 
-                return TargetData.lifecycleCoreSet.has(method) ? invoke() : TargetUtil.withContext(tmodel, key, invoke);
+                return TargetData.lifecycleCoreSet.has(method) ? invoke() : TargetUtil.withContext(tmodel, key, invoke, method);
             };
             
             wrappedMethod.__targetjsSource = sourceMethod;
@@ -290,6 +297,13 @@ class TargetUtil {
             const waitingForDom = TargetData.requiresDom(TargetUtil.getTargetName(nextTarget)) && !tmodel.hasDom();
 
             if (isEndTrigger) {
+                // onComplete may start more work. Register it before deciding
+                // whether the deferred target can run, including on a retry.
+                if (!targetValue.onCompleteFired && typeof target.onComplete === 'function' &&
+                        tmodel.isTargetDone(key) && TargetUtil.isTargetFullyCompleted(tmodel, key)) {
+                    TargetUtil.cleanupVisibleComplete(tmodel, key);
+                    TargetUtil.fireOnComplete(tmodel, key, target, targetValue);
+                }
                 const lastTriggeredCount = TargetUtil.getTriggeredByCompleteCount(tmodel, nextTarget, key);
                 if (targetValue.completeCount > lastTriggeredCount) {
                     canActivate = true;
@@ -640,6 +654,17 @@ class TargetUtil {
         return true;
     }
 
+    static fireOnComplete(tmodel, key, target, targetValue) {
+        if (!targetValue.onCompleteFired) {
+            targetValue.onCompleteFired = true;
+
+            if (typeof target?.onComplete === 'function') {
+                target.onComplete.call(tmodel);
+                tmodel.setTargetMethodName(key, 'onComplete');
+            }
+        }
+    }
+
     static cleanupTarget(tmodel, key) {
         TargetUtil.cleanupVisibleComplete(tmodel, key);
 
@@ -655,15 +680,7 @@ class TargetUtil {
         if (!targetValue) {
             return false;
         }
-        if (!targetValue.onCompleteFired) {
-            targetValue.onCompleteFired = true;
-
-            if (typeof target?.onComplete === 'function') {
-                target.onComplete.call(tmodel);
-                tmodel.setTargetMethodName(key, 'onComplete');
-            }
-            
-        }
+        TargetUtil.fireOnComplete(tmodel, key, target, targetValue);
 
         if (!TargetUtil.isTargetFullyCompleted(tmodel, key)) {
             return false;
@@ -1313,7 +1330,30 @@ class TargetUtil {
         return target;
     }
 
+    static releaseChildReferences(parent, removed) {
+        // When the last child leaves, layout can skip the now-empty
+        // container. Its previous frame must not keep that child alive.
+        if (parent.viewport?.currentChild && removed(parent.viewport.currentChild)) {
+            parent.viewport.setCurrentChild(undefined);
+        }
+        const visible = parent.visibleChildren;
+        let count = 0;
+        for (const child of visible) {
+            if (!removed(child)) { visible[count++] = child; }
+        }
+        visible.length = count;
+        for (const target of Object.values(parent.targetValues)) {
+            if (target?.childAction?.length) {
+                target.childAction = target.childAction.filter(child => !removed(child));
+            }
+        }
+    }
+
     static resetBeforeDeletion(tmodel) {
+        // Cancel before clearing the keys used to find the browser animation.
+        if (tmodel.hasAnimatingTargets()) {
+            tmodel.cancelAnimation({ mode: "hold", commitStyle: false });
+        }
         tmodel.updatingTargetList.length = 0;
         tmodel.activeTargetList.length = 0;
         tmodel.animatingMap?.clear();

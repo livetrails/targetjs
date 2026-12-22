@@ -15,17 +15,64 @@ class LoadingManager {
         this.fetchingImageMap = {};
         this.targetPageKeyMap = new WeakMap();
         this.fetchSeq = 0;
-        this.runtimeEpoch = 0;
+        this.runtimeEpoch = { deferred: null };
+    }
+
+    // A cached page keeps its in-flight requests. Responses arriving while
+    // away must wait for the original models and scheduler, never repeat a POST.
+    suspendPage() {
+        this.runtimeEpoch.deferred ??= [];
+        return {
+            epoch: this.runtimeEpoch,
+            fetchingAPIMap: this.fetchingAPIMap,
+            fetchingImageMap: this.fetchingImageMap,
+            tmodelKeyMap: this.tmodelKeyMap,
+            targetPageKeyMap: this.targetPageKeyMap
+        };
+    }
+
+    resumePage(page) {
+        this.runtimeEpoch = page.epoch;
+        this.fetchingAPIMap = page.fetchingAPIMap;
+        this.fetchingImageMap = page.fetchingImageMap;
+        this.tmodelKeyMap = page.tmodelKeyMap;
+        this.targetPageKeyMap = page.targetPageKeyMap;
+
+        const deferred = this.runtimeEpoch.deferred ?? [];
+        this.runtimeEpoch.deferred = null;
+        for (const complete of deferred) {
+            complete();
+        }
+    }
+
+    // Transport callbacks may outlive the entire app. Release the models
+    // they reference without replaying or cancelling a submitted request.
+    discardRequests(page = this) {
+        const epoch = page.epoch ?? this.runtimeEpoch;
+        epoch.deferred = null;
+        for (const requests of [page.fetchingAPIMap, page.fetchingImageMap]) {
+            for (const request of Object.values(requests)) {
+                request.epoch = null;
+                request.targets.length = 0;
+            }
+        }
     }
 
     clear() {
-        this.runtimeEpoch++;
+        if (this.runtimeEpoch.deferred) {
+            this.tmodelKeyMap = {};
+            this.targetPageKeyMap = new WeakMap();
+        } else {
+            this.discardRequests();
+        }
+        this.runtimeEpoch = { deferred: null };
         this.fetchingAPIMap = {};
         this.fetchingImageMap = {};
     }
     
     clearAll() {
-        this.runtimeEpoch++;
+        this.discardRequests();
+        this.runtimeEpoch = { deferred: null };
         this.cacheMap = {};
         this.tmodelKeyMap = {};
         this.fetchingAPIMap = {};
@@ -360,6 +407,10 @@ class LoadingManager {
     }    
 
     handleSuccess(fetchStatus, result) {
+        if (fetchStatus.epoch?.deferred) {
+            fetchStatus.epoch.deferred.push(() => this.handleSuccess(fetchStatus, result));
+            return;
+        }
         if (fetchStatus.epoch !== this.runtimeEpoch) {
             return;
         }
@@ -412,6 +463,10 @@ class LoadingManager {
     }
 
     handleError(fetchStatus, error) {
+        if (fetchStatus.epoch?.deferred) {
+            fetchStatus.epoch.deferred.push(() => this.handleError(fetchStatus, error));
+            return;
+        }
         if (fetchStatus.epoch !== this.runtimeEpoch) {
             return;
         }
@@ -621,7 +676,7 @@ class LoadingManager {
                 status.targets = status.targets.filter(target => !members.has(target.tmodel));
                 if (!status.targets.length) {
                     // Late success and error callbacks must leave the live cache alone.
-                    status.epoch = -1;
+                    status.epoch = null;
                     delete requests[id];
                 }
             }

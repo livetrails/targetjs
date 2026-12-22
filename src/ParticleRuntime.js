@@ -938,6 +938,19 @@ class ParticleRuntime {
         }
     }
 
+    // Capture synchronous setTarget calls in both value and onComplete.
+    // Restore the outer context before awaiting any of their animations.
+    invokeChildFunction(child, target, fn) {
+        const actions = target.completionScope === "none" ? undefined : { pending: [] };
+        const previousActions = this.currentFunctionActions;
+        this.currentFunctionActions = actions;
+        try {
+            return { value: fn.call(child), pending: actions?.pending };
+        } finally {
+            this.currentFunctionActions = previousActions;
+        }
+    }
+
     async runRuntimeTarget(index, runtimeTarget, targetIndex, sequenceId = "main", isCancelled) {
         if (isCancelled()) {
             return;
@@ -953,25 +966,15 @@ class ParticleRuntime {
             let value = target.value;
 
             if (typeof value === "function") {
-                const actions = target.completionScope === "none" ? undefined : { pending: [] };
-                const previousActions = this.currentFunctionActions;
-                this.currentFunctionActions = actions;
-
-                // Keep the implicit context only while the user's function runs.
-                // Async operations after its first await must use an explicit promise.
-                try {
-                    value = value.call(child);
-                } finally {
-                    this.currentFunctionActions = previousActions;
-                }
-
+                const call = this.invokeChildFunction(child, target, value);
+                value = call.value;
                 if (value?.then) {
                     value = await value;
                 }
 
                 // Only implicit setTarget() work is optional. Explicit promises still block.
-                if (actions?.pending.length) {
-                    await Promise.all(actions.pending);
+                if (call.pending?.length) {
+                    await Promise.all(call.pending);
                 }
 
                 if (isCancelled()) {
@@ -1354,6 +1357,10 @@ class ParticleRuntime {
             return true;
         }
 
+        const child = this.tmodel.childHandles[index];
+        if (!child) { return false; }
+        const previous = child.actualValues[execution.targetName];
+
         if (execution.kind === "render") {
             const changed = this.tmodel.setChildValue(
                 index,
@@ -1362,9 +1369,10 @@ class ParticleRuntime {
                 false
             );
 
+            if (changed && !execution.imperativeKey) {
+                this.notifyChildChange(child, execution, value, previous);
+            }
             if (changed && execution.imperativeKey) {
-                const child = this.tmodel.childHandles[index];
-
                 TargetUtil.notifyCompiledImperativeUpdate(child, execution.imperativeKey, execution.targetName);
 
                 // Out-of-flow explosion transforms redraw on the GPU clock.
@@ -1393,14 +1401,46 @@ class ParticleRuntime {
             return changed;
         }
 
-        const child = this.tmodel.childHandles[index];
-
-        if (!child || child.actualValues[execution.targetName] === value) {
-            return false;
-        }
-
+        if (previous === value) { return false; }
         child.actualValues[execution.targetName] = value;
+        if (!execution.imperativeKey) {
+            this.notifyChildChange(child, execution, value, previous);
+        }
         return true;
+    }
+
+    prepareChildCallback(child, entry) {
+        child.key = entry.key;
+        child.value = child.actualValues[entry.targetName];
+        child.prevTargetValue = entry.previousTargetName === undefined
+            ? undefined : child.actualValues[entry.previousTargetName];
+    }
+
+    notifyChildChange(child, execution, value, previous) {
+        const { targetName, targetIndex, sequenceId } = execution;
+        const entry = this.tmodel.childRuntimePrograms[child.index]?.[targetIndex];
+        if (!entry) { return; }
+        const target = entry.target;
+        if (typeof target.onValueChange !== "function" && typeof target.onUpdate !== "function" &&
+                !entry.hasReactiveFollower) { return; }
+
+        const state = this.tmodel.childRuntimeStates[child.index];
+        const owners = this.propertyOwners.get(state);
+        const owner = owners?.get(targetName);
+        if (!owner || owner.sequenceId !== sequenceId || owner.targetIndex !== targetIndex) { return; }
+
+        if (typeof target.onValueChange === "function" && !TUtil.areEqual(value, previous, target.deepEquality)) {
+            const cycle = state.targetCycles[this.getExecutionId(sequenceId, targetIndex)] ?? 0;
+            this.prepareChildCallback(child, entry);
+            target.onValueChange.call(child, value, previous, cycle);
+            if (!child.exists() || owners.get(targetName) !== owner) { return; }
+        }
+        if (owner.react) {
+            owner.react();
+        } else if (typeof target.onUpdate === "function") {
+            this.prepareChildCallback(child, entry);
+            target.onUpdate.call(child, child, targetName);
+        }
     }
     
     requestAnimationFrame() {

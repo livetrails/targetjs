@@ -9,6 +9,7 @@ import { TargetUtil } from "./TargetUtil.js";
 import { TModelUtil } from "./TModelUtil.js";
 import { TModel } from "./TModel.js";
 import { ParticleTModel } from "./ParticleTModel.js";
+import { SearchUtil } from "./SearchUtil.js";
 import { StateUtil } from "./StateUtil.js";
 import { Easing } from "./Easing.js";
 import { StateSnapshot } from "./StateSnapshot.js";
@@ -697,21 +698,13 @@ class StateManager {
     }
 
     detachScope(scope) {
-        const { root, models, members, ids } = scope;
+        const { root, models, members } = scope;
         const manager = tApp.manager;
         const location = getLocationManager();
         const events = getEvents();
         getLoader().detachScope(scope);
-        for (const [key, event] of Object.entries(events.attachedEventMap ?? {})) {
-            if (!ids.has(key.split(" ")[0])) { continue; }
-            if (key.endsWith(" dom")) {
-                event.$dom.detachEvent(event.event, events.bindedHandleEvent, event.capture);
-            }
-            delete events.attachedEventMap[key];
-        }
-        for (const key of Object.keys(events.eventTargetMap ?? {})) {
-            if (ids.has(key.split(" ")[0])) { delete events.eventTargetMap[key]; }
-        }
+        events.detachScope(scope);
+        SearchUtil.clear();
         for (const [key, event] of manager.targetExecutionEvents ?? []) {
             if (members.has(event.model)) { manager.targetExecutionEvents.delete(key); }
         }

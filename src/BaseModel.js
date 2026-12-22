@@ -1057,15 +1057,9 @@ class BaseModel {
     }
     
     isKeyAnimating(key) {
-        if (!this.animatingMap) {
-            return false;
-        }
-        
-        const { originalTargetName } = TargetUtil.getOriginalNames(this, key);
+        return this.animatingMap?.has(key) ?? false;
+    }
 
-        return this.animatingMap.has(key) && this.animatingMap.get(key).originalTargetName === originalTargetName;
-    } 
-    
     addToUpdatingChildren(child) {
         this.updatingChildrenMap ||= new Map();
         this.updatingChildrenMap.set(child.oid, child);
@@ -1199,6 +1193,9 @@ class BaseModel {
             TargetUtil.disableEventBatching(invokerTModel, invokerTargetName);
 
             if (this.targetValues[key]) {
+                // An older native animation can still be sampled or finalized
+                // before this activation installs its replacement frames.
+                targetValue.epoch = (targetValue.epoch ?? 0) + 1;
                 targetValue.activationTime = TUtil.now();
                 targetValue.lastUpdate = TUtil.now();
                 targetValue.isImperative = false;
@@ -1216,7 +1213,13 @@ class BaseModel {
             targetValue.onCompleteFired = false;
             targetValue.createChild = actualOptions?.asChild === true;
 
-            this.setTargetStatus(key, 'active');          
+            this.setTargetStatus(key, 'active');
+
+            // External activations can arrive after the last scheduler pass.
+            const scheduler = getRunScheduler();
+            if (scheduler && !scheduler.runningFlag) {
+                scheduler.scheduleOnlyIfEarlier(0, `activate-${this.oid}-${key}`);
+            }
         }
 
         return this;

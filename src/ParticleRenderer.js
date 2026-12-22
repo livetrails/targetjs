@@ -69,6 +69,18 @@ class ParticleRenderer {
 
     // Independent canvases share only the device and immutable 2D pipelines.
     // Each renderer still owns its uniforms, vertex buffers and effect texture.
+    static createDeviceGroup(retry) {
+        const group = { clients: new Set(), pipelines: new Map(), retry };
+        group.onPageHide = event => {
+            const parked = this.closeDeviceGroup(group, { preserve: event.persisted });
+            if (parked.length) {
+                window.addEventListener('pageshow', () => this.resumeLayers(parked), { once: true });
+            }
+        };
+        window.addEventListener('pagehide', group.onPageHide);
+        return group;
+    }
+
     static async openDevice(group) {
         try {
             const adapter = await navigator.gpu.requestAdapter();
@@ -86,7 +98,19 @@ class ParticleRenderer {
                 return;
             }
             group.device = device;
-            device.lost.then(info => this.failDevice(group, info));
+            device.lost.then(info => {
+                if (this.deviceGroup !== group) {
+                    return;
+                }
+                // A newly requested device may itself arrive lost. Allow only
+                // one replacement for the whole group, even with many canvases.
+                if (info.reason === 'destroyed' || group.retry) {
+                    this.failDevice(group, info);
+                    return;
+                }
+                const parked = this.closeDeviceGroup(group, { preserve: true });
+                this.resumeLayers(parked, true);
+            });
             device.addEventListener?.('uncapturederror', event => {
                 if (globalThis.GPUOutOfMemoryError && event.error instanceof globalThis.GPUOutOfMemoryError) {
                     this.failDevice(group, event.error);
@@ -103,16 +127,82 @@ class ParticleRenderer {
         if (this.deviceGroup !== group) {
             return;
         }
-        this.deviceGroup = undefined;
         TUtil.webGpuDeviceFailed = true;
         TUtil.webGpuAvailable = false;
         console.warn('TargetJS: WebGPU unavailable. New models will use DOM until reload.', reason);
+        this.closeDeviceGroup(group, { failed: true });
+    }
+
+    static closeDeviceGroup(group, { preserve = false, failed = false } = {}) {
+        const parked = [];
+        if (this.deviceGroup !== group) {
+            return parked;
+        }
+        // Invalidate the group before destroying a device or pending callbacks
+        // could tear down the replacement. Never dispose the particle runtime.
+        this.deviceGroup = undefined;
+        window.removeEventListener('pagehide', group.onPageHide);
         for (const ref of group.clients) {
-            ref.deref()?.stopPresentation();
+            const layer = ref.deref();
+            if (!layer) {
+                continue;
+            }
+            if (preserve) {
+                // The layer supplies the scroll range. Keep its empty DOM
+                // box in place while the device and canvas are replaced.
+                const holder = layer.canvasLayer;
+                if (holder) {
+                    layer.canvas?.remove();
+                    layer.canvasLayer = undefined;
+                }
+                parked.push({ layer, holder, source: layer.explodeSourceCanvas });
+            }
+            if (failed) {
+                layer.stopPresentation();
+            } else {
+                layer.destroy();
+            }
         }
         group.clients.clear();
         group.pipelines.clear();
         group.device?.destroy();
+        return parked;
+    }
+
+    static resumeLayers(parked, retry = false) {
+        for (const { layer, holder, source } of parked) {
+            const model = layer.tmodel;
+            if (model.particleRenderer !== layer || model.particleRuntime?.disposed) {
+                holder?.remove();
+                continue;
+            }
+            const replacement = new ParticleRenderer(model);
+            model.particleRenderer = replacement;
+            replacement.canvasLayer = holder;
+            replacement.deviceRetry = retry;
+            replacement.recovery = replacement.resumePresentation(source).catch(error => {
+                if (!replacement.disposed) {
+                    replacement.stopPresentation();
+                    console.warn('TargetJS: could not restore GPU layer.', error);
+                }
+            });
+        }
+    }
+
+    async resumePresentation(source) {
+        // Let the old upload settle and install every new renderer before
+        // nested scenes look up their shared owner.
+        const model = this.tmodel;
+        await model.particleSyncPromise;
+        if (this.disposed || model.particleRenderer !== this || !model.hasDom()) {
+            return;
+        }
+        if (source && !await this.setExplodeSource({ canvas: source })) {
+            return;
+        }
+        if (!this.disposed && model.particleRenderer === this) {
+            await model.onDomAvailable();
+        }
     }
 
     joinDeviceGroup(group) {
@@ -138,9 +228,7 @@ class ParticleRenderer {
             }
             group.clients.delete(ref);
         }
-        ParticleRenderer.deviceGroup = undefined;
-        group.pipelines.clear();
-        group.device?.destroy();
+        ParticleRenderer.closeDeviceGroup(group);
     }
 
     stopPresentation() {
@@ -316,7 +404,7 @@ class ParticleRenderer {
             return;
         }
 
-        const group = ParticleRenderer.deviceGroup ??= { clients: new Set(), pipelines: new Map() };
+        const group = ParticleRenderer.deviceGroup ??= ParticleRenderer.createDeviceGroup(this.deviceRetry);
         this.joinDeviceGroup(group);
         const device = await (group.ready ??= ParticleRenderer.openDevice(group));
         if (this.disposed || !device || this.group !== group) {
@@ -365,18 +453,20 @@ class ParticleRenderer {
             return;
         }
 
-        this.canvasLayer = document.createElement("div");
-        this.canvasLayer.setAttribute("data-targetjs-gpu-layer", "true");
+        if (!this.canvasLayer) {
+            this.canvasLayer = document.createElement("div");
+            this.canvasLayer.setAttribute("data-targetjs-gpu-layer", "true");
 
-        Object.assign(this.canvasLayer.style, {
-            position: "absolute",
-            left: "0px",
-            top: "0px",
-            width: "100%",
-            height: "100%",
-            pointerEvents: "none",
-            zIndex: "0"
-        });
+            Object.assign(this.canvasLayer.style, {
+                position: "absolute",
+                left: "0px",
+                top: "0px",
+                width: "100%",
+                height: "100%",
+                pointerEvents: "none",
+                zIndex: "0"
+            });
+        }
 
         this.canvas = document.createElement("canvas");
         this.canvas.setAttribute("data-targetjs-gpu-children", "true");
@@ -871,6 +961,8 @@ class ParticleRenderer {
             return false;
         }
 
+        // Keep the CPU copy if the device is lost during the first upload.
+        this.explodeSourceCanvas = sourceCanvas;
         const initialized = await this.init();
 
         if (!initialized || this.disposed) {
@@ -896,7 +988,6 @@ class ParticleRenderer {
 
         this.explodeTexture?.destroy();
 
-        this.explodeSourceCanvas = sourceCanvas;
         this.explodeTexture = texture;
         this.explodeTextureReady = true;
 
@@ -917,45 +1008,38 @@ class ParticleRenderer {
         return createImageBitmap(this.explodeSourceCanvas);
     }
 
+    // Both pipelines sample the original source rectangle, even after a
+    // fragment moves. Solid and explicitly untextured particles use color.
+    getExplodeImageFragment(child, index) {
+        if (!this.explodeTextureReady || child.actualValues.image === false ||
+                TUtil.isDefined(child.actualValues.backgroundColor)) {
+            return;
+        }
+        return this.tmodel.getExplodeFragment(Number.isInteger(child.index) ? child.index : index);
+    }
+
+    writeExplodeUV(data, offset, fragment) {
+        const { width, height } = this.tmodel.explodeChildrenState;
+        data[offset] = fragment.x / width;
+        data[offset + 1] = fragment.y / height;
+        data[offset + 2] = (fragment.x + fragment.width) / width;
+        data[offset + 3] = (fragment.y + fragment.height) / height;
+    }
+
     createExplodeFragmentData(children) {
         const data = new Float32Array(children.length * 4);
-        const state = this.tmodel.explodeChildrenState;
-        const sourceWidth = state?.width || 1;
-        const sourceHeight = state?.height || 1;
-
         for (let index = 0; index < children.length; index++) {
-            const child = children[index];
-            const childIndex = Number.isInteger(child?.index) ? child.index : index;
-            const fragment = this.tmodel.getExplodeFragment(childIndex);
-            const offset = index * 4;
-
-            if (!fragment) {
-                data[offset] = 0;
-                data[offset + 1] = 0;
-                data[offset + 2] = 0;
-                data[offset + 3] = -1;
-
-                continue;
+            const fragment = this.getExplodeImageFragment(children[index], index);
+            if (fragment) {
+                this.writeExplodeUV(data, index * 4, fragment);
+            } else {
+                // The 2D shader uses a negative fourth component for solid fills.
+                data[index * 4 + 3] = -1;
             }
-
-            const u0 = fragment.x / sourceWidth;
-            const v0 = fragment.y / sourceHeight;
-            const u1 = (fragment.x + fragment.width) / sourceWidth;
-            const v1 = (fragment.y + fragment.height) / sourceHeight;
-            const hasBackground = TUtil.isDefined(child.actualValues.backgroundColor);
-
-            const useImage = this.explodeTextureReady && !hasBackground;
-            data[offset] = u0;
-            data[offset + 1] = v0;
-            data[offset + 2] = u1;
-
-            // A negative fourth value means image:false.
-            data[offset + 3] = useImage ? v1 : -(v1 + 1);
         }
-
         return data;
     }
-    
+
     updateExplodeFragmentBuffer(children) {
         const data = this.createExplodeFragmentData(children);
 
@@ -2014,38 +2098,54 @@ class ParticleRenderer {
         const height = this.canvas.height;
         const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
 
-        const buffer = this.device.createBuffer({
+        const device = this.device;
+        const buffer = device.createBuffer({
             size: bytesPerRow * height,
             usage:
                 globalThis.GPUBufferUsage.COPY_DST |
                 globalThis.GPUBufferUsage.MAP_READ
         });
 
-        const texture = this.context.getCurrentTexture();
-        const commandEncoder = this.device.createCommandEncoder();
+        let pixels;
+        try {
+            const texture = this.context.getCurrentTexture();
+            const commandEncoder = device.createCommandEncoder();
 
-        this.encodeRenderPass(commandEncoder, texture.createView());
+            this.encodeRenderPass(commandEncoder, texture.createView());
+            commandEncoder.copyTextureToBuffer(
+                { texture },
+                { buffer, bytesPerRow },
+                { width, height }
+            );
+            device.queue.submit([commandEncoder.finish()]);
 
-        commandEncoder.copyTextureToBuffer(
-            { texture },
-            { buffer, bytesPerRow },
-            { width, height }
-        );
+            await buffer.mapAsync(globalThis.GPUMapMode.READ);
+            const mapped = new Uint8Array(buffer.getMappedRange());
+            pixels = new Uint8ClampedArray(width * height * 4);
+            const rowSize = width * 4;
 
-        this.device.queue.submit([commandEncoder.finish()]);
-
-        await buffer.mapAsync(globalThis.GPUMapMode.READ);
-
-        const mapped = new Uint8Array(buffer.getMappedRange());
-        const pixels = new Uint8ClampedArray(width * height * 4);
-        const rowSize = width * 4;
-
-        for (let y = 0; y < height; y++) {
-            pixels.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + rowSize), y * rowSize);
+            for (let y = 0; y < height; y++) {
+                pixels.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + rowSize), y * rowSize);
+            }
+        } catch (error) {
+            if (error.name !== "AbortError") {
+                throw error;
+            }
+            // This private buffer is never unmapped while a read is pending.
+            // A device teardown may abort the read before lost is delivered.
+            await device.lost;
+            const next = this.tmodel.particleRenderer;
+            if (next !== this && next?.recovery) {
+                await next.recovery;
+                return next.captureBitmap();
+            }
+            if (!this.disposed) {
+                throw error;
+            }
+            return;
+        } finally {
+            buffer.destroy();
         }
-
-        buffer.unmap();
-        buffer.destroy();
 
         if (format.startsWith("bgra")) {
             for (let i = 0; i < pixels.length; i += 4) {

@@ -85,6 +85,9 @@ class ParticleChild {
                     if (['x', 'y', 'width', 'height', 'scale'].includes(cleanKey)) {
                         this.gpuOwner.invalidateLayout();
                     }
+                    if (VisibilityUtil.affectsBounds(cleanKey)) {
+                        this.gpuOwner.invalidateParticleBounds(this);
+                    }
                     this.gpuOwner.requestParticleRender();
                 }
             } else {
@@ -415,15 +418,8 @@ class ParticleChild {
         const y = this.absY;
         const width = scale * this.getWidth();
         const height = scale * this.getHeight();
-        const margin = 20;
-
-        const status = VisibilityUtil.checkVisibility(this, {
-            x: x - margin,
-            y: y - margin,
-            r: x + width + margin,
-            b: y + height + margin
-        });
-
+        const rect = VisibilityUtil.getRect(x, y, width, height, this.actualValues);
+        const status = VisibilityUtil.checkVisibility(this, rect);
 
         this.actualValues.viewportIsVisible = status.isVisible;
 

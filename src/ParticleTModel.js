@@ -1,3 +1,4 @@
+import { VisibilityUtil } from "./VisibilityUtil.js";
 import { TModel } from "./TModel.js";
 import { TModelFactory } from "./TModelFactory.js";
 import { ParticleRenderer } from "./ParticleRenderer.js";
@@ -382,8 +383,9 @@ class ParticleTModel extends TModel {
         this.childTargetMaps[index] = child.allTargetMap;
 
         // Collect imperative assignments issued synchronously by a sequential parent target.
-        // TargetExecutor calls handleSpecialTarget() after evaluating the parent function.
-        if (originalTModel === this && TargetUtil.isSafeTargetKey(originalTargetName) && originalTargetName.endsWith("$$") &&
+        // Lifecycle callbacks can run after handleSpecialTarget has drained
+        // that batch, so send their writes straight to the runtime.
+        if (originalTModel === this && !TargetUtil.currentCallback && TargetUtil.isSafeTargetKey(originalTargetName) && originalTargetName.endsWith("$$") &&
                 TargetUtil.getOwnTarget(this.targets, originalTargetName) && this.targetValues[originalTargetName]?.status !== "done") {
             const targetName = TargetUtil.getTargetName(originalTargetName);
             const targetValues = TargetUtil.getOwnTarget(this.childTargetValues, targetName) ?? (this.childTargetValues[targetName] = []);
@@ -432,6 +434,9 @@ class ParticleTModel extends TModel {
         }
 
         child.actualValues[cleanKey] = value;
+        if (VisibilityUtil.affectsBounds(cleanKey)) {
+            this.invalidateParticleBounds(child);
+        }
 
         if (ParticleUtil.isGpuTarget(cleanKey) || cleanKey === 'isVisible') {
             this.particleValuesDirty = true;
@@ -588,7 +593,11 @@ class ParticleTModel extends TModel {
             let layoutChanged = false;
 
             for (const property of Object.keys(childSteps)) {
-                child.actualValues[property] = values[index]?.[property];
+                const value = values[index]?.[property];
+                if (child.actualValues[property] !== value && VisibilityUtil.affectsBounds(property)) {
+                    this.invalidateParticleBounds(child);
+                }
+                child.actualValues[property] = value;
 
                 if (ParticleUtil.affectsChildLayout(property)) {
                     child.removeFromNoDomUpdatingTargets(property);
@@ -867,6 +876,7 @@ class ParticleTModel extends TModel {
             }
             if (group.actualValues[key] !== value) {
                 group.actualValues[key] = value;
+                this.invalidateParticleBounds(group);
                 changed = true;
             }
         }
@@ -909,6 +919,7 @@ class ParticleTModel extends TModel {
                     viewport.setLocation();
                 }
                 if (child.x !== oldX || child.y !== oldY) {
+                    this.invalidateParticleBounds(child);
                     changed = true;
                 }
 
@@ -962,10 +973,12 @@ class ParticleTModel extends TModel {
                 }
                 if (!root.gpuManualPositionAxes?.x && root.actualValues.x !== x) {
                     root.actualValues.x = x;
+                    this.invalidateParticleBounds(root);
                     changed = true;
                 }
                 if (!root.gpuManualPositionAxes?.y && root.actualValues.y !== y) {
                     root.actualValues.y = y;
+                    this.invalidateParticleBounds(root);
                     changed = true;
                 }
                 x += width + gap;
@@ -1218,7 +1231,7 @@ class ParticleTModel extends TModel {
             const gpuDefinition = Object.fromEntries(Object.entries(definition).filter(([key, value]) =>
                 key !== 'renderer' && key !== 'asChild' &&
                 !/^on[A-Z]/.test(key) &&
-                !(value && typeof value === 'object' && value.active === false)
+                (value?.active !== false || TargetParser.isTargetSpecObject(value))
             ));
             const compiled = this.prepareInitialGpuChildRuntime(ParticleUtil.compileChildDefinition(handle, gpuDefinition), gpuDefinition);
             const child = this.createGpuChild(compiled.renderDefinition);
@@ -1260,6 +1273,7 @@ class ParticleTModel extends TModel {
 
             this.childGeneration++;
             this.childrenUpdateFlag = true;
+            VisibilityUtil.invalidateBounds(this);
             this.markLayoutDirty("addGpuChild");
 
             App.tmodelIdMap[handle.oid] = handle;
@@ -1278,7 +1292,8 @@ class ParticleTModel extends TModel {
     
     prepareInitialGpuChildRuntime(compiled, definition) {
         for (const [key, specification] of Object.entries(definition)) {
-            if (TargetUtil.getTargetName(key) !== key || !TargetParser.isTargetSpecObject(specification) || !ParticleUtil.isGpuTarget(key)) {
+            if (specification?.active === false || TargetUtil.getTargetName(key) !== key ||
+                    !TargetParser.isTargetSpecObject(specification) || !ParticleUtil.isGpuTarget(key)) {
                 continue;
             }
 
@@ -1327,6 +1342,16 @@ class ParticleTModel extends TModel {
     }
 
 
+    removeChildren() {
+        // Logical GPU children do not live in the DOM child list. Remove
+        // from the end so earlier particles keep their draw-buffer slots.
+        const roots = this.getGpuLogicalRoots();
+        for (let i = roots.length - 1; i >= 0; i--) {
+            this.removeChild(roots[i]);
+        }
+        return super.removeChildren();
+    }
+
     removeChild(child) {
         if (child instanceof ParticleChild && child.isGpuGroup) {
             return this.removeGpuLogicalChild(child);
@@ -1344,7 +1369,7 @@ class ParticleTModel extends TModel {
             }
         }
 
-        const index = this.childHandles.indexOf(child);
+        const index = this.childHandles[child.index] === child ? child.index : this.childHandles.indexOf(child);
 
         if (index < 0) {
             return;
@@ -1355,6 +1380,22 @@ class ParticleTModel extends TModel {
         }
 
         this.particleRuntime.removeChild(index);
+
+        // Source rectangles are indexed by draw-buffer slot. Compact them
+        // with the particles, keeping the surviving tiles' original crops.
+        const burst = this.explodeChildrenState;
+        if (burst?.renderer === 'gpu') {
+            const tile = index - burst.firstExplodeChild;
+            if (tile < 0) {
+                burst.firstExplodeChild--;
+            } else if (tile < burst.count) {
+                // Older snapshots use a uniform grid without a rectangle list.
+                burst.fragments ??= Array.from({ length: burst.count }, (_, i) =>
+                    this.getExplodeFragment(burst.firstExplodeChild + i));
+                burst.fragments.splice(tile, 1);
+                burst.count--;
+            }
+        }
 
         this.childHandles.splice(index, 1);
         this.childActualValues.splice(index, 1);
@@ -1369,7 +1410,7 @@ class ParticleTModel extends TModel {
         child.index = -1;
         child.disposed = true;
         const siblings = child.parent === this ? this.gpuTreeRoots : child.parent?.logicalChildren;
-        const logicalIndex = siblings?.indexOf(child) ?? -1;
+        const logicalIndex = siblings?.lastIndexOf(child) ?? -1;
         if (logicalIndex >= 0) {
             siblings.splice(logicalIndex, 1);
         }
@@ -1378,9 +1419,13 @@ class ParticleTModel extends TModel {
             this.childHandles[i].index = i;
         }
 
+        if (!this.childHandles.length) {
+            TargetUtil.releaseChildReferences(this, item => item?.gpuOwner === this && item.disposed);
+        }
         this.childGeneration++;
         this.particleValuesDirty = true;
         this.invalidateLayout();
+        VisibilityUtil.invalidateBounds(this);
         this.markLayoutDirty("removeGpuChild");
         this.requestParticleRender();
 
@@ -1603,6 +1648,7 @@ class ParticleTModel extends TModel {
 
             if (child.actualValues[property] !== value) {
                 child.actualValues[property] = value;
+                this.invalidateParticleBounds(child);
                 changed = true;
             }
 
@@ -1922,7 +1968,14 @@ class ParticleTModel extends TModel {
             return super.shouldCalculateChildren();
         }
 
-        if (!this.getDirtyLayout() && this.completeLayoutEpoch === this.layoutEpoch && !this.hasLayoutStateChanged()) {
+        const dirty = this.getDirtyLayout();
+        // An unmounted group can be waiting for its first canvas. Its initial
+        // visibility transition alone should not keep re-laying out every leaf.
+        const waitingForDisplay = dirty?.count === 1 && dirty.oids[this.oid] === this &&
+            (dirty.lastKey === this.oid + "#isNowVisible" || dirty.lastKey === this.oid + "#childBounds") &&
+            !this.isVisible() && !this.hasDom() && !this.isNowInvisible && !this.childrenUpdateFlag;
+        if (!this.visibilityDirty && (!dirty || waitingForDisplay) &&
+                this.completeLayoutEpoch === this.layoutEpoch && !this.hasLayoutStateChanged()) {
             this.currentStatus = undefined;
             this.requestParticleRender();
 
@@ -2060,6 +2113,9 @@ class ParticleTModel extends TModel {
 
                 child.actualValues[property] = value;
                 changed = true;
+                if (VisibilityUtil.affectsBounds(property)) {
+                    this.invalidateParticleBounds(child);
+                }
 
                 if (ParticleUtil.affectsChildLayout(property)) {
                     layoutChanged = true;
@@ -2083,6 +2139,15 @@ class ParticleTModel extends TModel {
         }
 
         return current.some((value, index) => value !== previous[index]);
+    }
+
+    invalidateParticleBounds(child) {
+        // GPU writes bypass TModel.val. A transform on a group affects only
+        // the draw slots beneath it, not unrelated groups in this canvas.
+        const first = VisibilityUtil.childChanged(this, child);
+        if (first || (this.visibilityStatus?.selfVisible === false && !this.dirtyLayout)) {
+            this.markLayoutDirty("childBounds");
+        }
     }
 
     invalidateLayout() {

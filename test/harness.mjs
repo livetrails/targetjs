@@ -18,13 +18,13 @@ after(async () => browser?.close());
 
 // Each test loads the source modules in a fresh, secure localhost context.
 // No HTTP server, network access, framework mocks or shared target state.
-async function serve(route) {
+async function serve(route, html) {
     const { origin, pathname } = new URL(route.request().url());
     if (origin !== "http://localhost") return route.abort();
     if (pathname === "/") {
         return route.fulfill({
             contentType: "text/html",
-            body: '<!doctype html><div id="tgjs-root"></div>'
+            body: html ?? '<!doctype html><div id="tgjs-root"></div>'
         });
     }
     if (!/^\/src\/[\w$]+\.js$/.test(pathname)) return route.abort();
@@ -49,10 +49,12 @@ async function setup(renderer) {
             return {
                 renderer, instances,
                 value(i) {
-                    return {
-                        width: 32, height: 32, backgroundColor: "crimson",
-                        x: 0, y: i * 40, ...targets(i)
-                    };
+                    // Overwriting an existing key keeps its earlier position in JS.
+                    // Insert defaults only for omitted keys so $ observes the declared predecessor.
+                    const supplied = targets(i);
+                    const defaults = { width: 32, height: 32, backgroundColor: "crimson", x: 0, y: i * 40 };
+                    for (const key of Object.keys(supplied)) delete defaults[key];
+                    return { ...defaults, ...supplied };
                 }
             };
         },
@@ -87,17 +89,30 @@ async function results(hosts) {
     return { trace, renderers };
 }
 
-export async function run(t, renderer, scenario, hosts = { "": renderer }) {
-    const page = await browser.newPage();
+// Interactive cases drive the actual browser while targets are running.
+export async function openScene(t, renderer = "dom", { hasTouch = false, html, expectedHttpError, expectedConsoleError } = {}) {
+    const page = await browser.newPage({ hasTouch });
+    page.setDefaultTimeout(10000);
     t.after(() => page.close());
     const errors = [];
     page.on("pageerror", error => errors.push(error.stack || error.message));
     page.on("console", message => {
-        if (message.type() === "error") errors.push(message.text());
+        if (message.type() !== "error") return;
+        if (expectedConsoleError && message.text().startsWith(expectedConsoleError)) return;
+        if (expectedHttpError && message.location().url === expectedHttpError &&
+            message.text().startsWith("Failed to load resource")) return;
+        errors.push(message.text());
     });
-    await page.route("**/*", serve);
+    t.after(() => assert.deepEqual(errors, [], "Unexpected browser errors: " + errors.join("\n")));
+    await page.route("**/*", route => serve(route, html));
     await page.goto("http://localhost/");
-    await page.evaluate(setup, renderer);
+    // An embedded snapshot must receive its App definition before App.ready resolves.
+    if (html === undefined) await page.evaluate(setup, renderer);
+    return page;
+}
+
+export async function run(t, renderer, scenario, hosts = { "": renderer }) {
+    const page = await openScene(t, renderer);
     await page.evaluate(scenario);
     try {
         // Timers only bound a stall. Every ordering assertion uses values captured
@@ -118,10 +133,9 @@ export async function run(t, renderer, scenario, hosts = { "": renderer }) {
             return { trace, blockers: api.TargetUtil.getCompletionBlockers(root).map(b => b.name),
                 status: Object.fromEntries(Object.entries(root.targetValues).map(([k, v]) => [k, v.status])) };
         });
-        assert.fail(JSON.stringify({ ...state, errors, message: error.message }));
+        assert.fail(JSON.stringify({ ...state, message: error.message }));
     }
     const result = await page.evaluate(results, hosts);
-    assert.deepEqual(errors, []);
     assert.deepEqual(result.renderers, hosts, "Expected live DOM elements or a working WebGPU canvas");
     return result.trace;
 }

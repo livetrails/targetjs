@@ -171,7 +171,10 @@ class ParticleUtil {
             TUtil.isDefined(target.easing) ||
             TUtil.isDefined(target.cycles) ||
             TUtil.isDefined(target.loop) ||
-            TUtil.isDefined(target.pauseOn);
+            TUtil.isDefined(target.pauseOn) ||
+            typeof target.onValueChange === "function" ||
+            typeof target.onUpdate === "function" ||
+            typeof target.onComplete === "function";
     }
     
     static compileChildDefinition(child, definition) {
@@ -182,9 +185,9 @@ class ParticleUtil {
             return {
                 key,
                 target,
-                mode: ParticleUtil.getTargetMode(key),
+                mode: target?.active === false ? "inactive" : ParticleUtil.getTargetMode(key),
                 targetName: ParticleUtil.getTargetName(key),
-                requiresRuntime: ParticleUtil.requiresRuntime(key, target)
+                requiresRuntime: target?.active === false || ParticleUtil.requiresRuntime(key, target)
             };
         });
 
@@ -246,7 +249,7 @@ class ParticleUtil {
             }
         }
 
-        for (const entry of entries) {
+        for (const [i, entry] of entries.entries()) {
             if (!entry.requiresRuntime) {
                 continue;
             }
@@ -263,6 +266,14 @@ class ParticleUtil {
                 renderable: ParticleUtil.isGpuTarget(entry.key)
             };
 
+            // Static fields may have been folded into the render definition. Only
+            // link adjacent declarations, never an unrelated earlier animation.
+            if (entry.mode === "reactive" && i > 0) {
+                runtimeTarget.previousTargetName = entries[i - 1].targetName;
+            }
+            if (entries[i + 1]?.mode === "reactive") {
+                runtimeTarget.hasReactiveFollower = true;
+            }
             runtimeTargets.push(runtimeTarget);
 
             if (ParticleUtil.isGpuTarget(entry.key) && entry.mode === "immediate" && !ParticleUtil.isFunctionBasedTarget(entry.target)) {

@@ -312,6 +312,10 @@ class AnimationUtil {
                 if (!needsRefire) {
                     record.needsFireOnStep = false;
                 }
+            } else if (record.needsFireOnStep && steps > 0 && !targetValue.isImperative) {
+                // Native frames can change the value before step 1 or within
+                // one rounded step. Keep step hooks and $ followers deduplicated.
+                TUtil.handleValueChange(tmodel, originalKey);
             }
         }
 

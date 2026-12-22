@@ -3,6 +3,7 @@ import { TModel } from "./TModel.js";
 import { EventListener } from "./EventListener.js";
 import { LoadingManager } from "./LoadingManager.js";
 import { LocationManager } from "./LocationManager.js";
+import { BracketGenerator } from "./BracketGenerator.js";
 import { PageManager } from "./PageManager.js";
 import { StateManager } from "./StateManager.js";
 import { TModelManager } from "./TModelManager.js";
@@ -137,6 +138,12 @@ const AppFn = () => {
 
         await my.runScheduler.resetRuns();
 
+        // A model can leave the ID map just before stop() cancels the run
+        // that would have disposed its subtree. Drain it on this page.
+        if (my.manager.deletedTModelRoots.size) {
+            my.manager.collectDeletedTModels();
+            my.manager.deleteDoms();
+        }
         return my;
     };
 
@@ -230,7 +237,10 @@ App.unmount = async () => {
     root.clearAnimatingChildren();
     
     await tApp.reset();
+    tApp.pager.dispose();
+    tApp.stateManager.clearAll();
     tApp.loader.clearAll();
+    BracketGenerator.reset();
 
     App.oids = {};
     App.tmodelIdMap = {};

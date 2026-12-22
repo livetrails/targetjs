@@ -1,6 +1,8 @@
+import { BracketGenerator } from "./BracketGenerator.js";
 import { $Dom } from "./$Dom.js";
 import { TUtil } from "./TUtil.js";
-import { App, getLocationManager, getEvents, getTargetManager, tRoot, getRunScheduler } from "./App.js";
+import { SearchUtil } from "./SearchUtil.js";
+import { App, getLoader, getLocationManager, getEvents, getTargetManager, tRoot, getRunScheduler } from "./App.js";
 import { TModelUtil } from "./TModelUtil.js";
 import { TargetUtil } from "./TargetUtil.js";
 import { AnimationUtil } from "./AnimationUtil.js";
@@ -411,22 +413,45 @@ class TModelManager {
     }
     
     collectDeletedTModels() {
-        for (const root of this.deletedTModelRoots) {
-            if (root.exists()) {
-                continue;
-            }
-
-            this.addDeletedTree(root);
+        if (!this.deletedTModelRoots.size) {
+            return;
         }
-
+        const members = new Set();
+        const parents = new Set();
+        for (const root of this.deletedTModelRoots) {
+            // A move can reattach a model in the same pass.
+            if (!root.exists()) {
+                this.addDeletedTree(root, members);
+                if (root.parent) { parents.add(root.parent); }
+            }
+        }
         this.deletedTModelRoots.clear();
+        if (!members.size) { return; }
+
+        // Batch the registry scans, including large removeChildren() calls.
+        const ids = new Set();
+        for (const model of members) { ids.add(model.oid); }
+        getEvents().detachScope({ members, ids });
+        getLoader().detachScope({ members, ids });
+        SearchUtil.clear();
+        for (const [key, event] of this.targetExecutionEvents) {
+            if (members.has(event.model)) { this.targetExecutionEvents.delete(key); }
+        }
+        for (const parent of parents) {
+            TargetUtil.releaseChildReferences(parent, child => members.has(child));
+        }
     }
-    
-    addDeletedTree(tmodel) {
-        if (tmodel.isLightweightChild) {
+
+    addDeletedTree(tmodel, members) {
+        if (tmodel.isLightweightChild || members.has(tmodel)) {
             return;
         }
 
+        members.add(tmodel);
+        if (tmodel.hasAnimatingTargets()) {
+            tmodel.cancelAnimation({ mode: "hold", commitStyle: false });
+        }
+        tmodel.gpuSurfaceOwner?.unregisterTModelSurface(tmodel);
         tmodel.disposeRuntimeDerivedState?.();
 
         delete this.visibleOidMap[tmodel.oid];
@@ -438,20 +463,29 @@ class TModelManager {
         }
         
         for (const child of tmodel.childHandles ?? []) {
+            members.add(child);
             if (App.tmodelIdMap[child.oid] === child) {
                 delete App.tmodelIdMap[child.oid];
             }
         }
 
-        getLocationManager().domIslandSet.delete(tmodel);
+        const location = getLocationManager();
+        location.domIslandSet.delete(tmodel);
+        location.earlyVisualTargets.delete(tmodel);
+        if (location.visibleChildrenLengthMap[tmodel.oid]?.tmodel === tmodel) {
+            delete location.visibleChildrenLengthMap[tmodel.oid];
+        }
+        if (BracketGenerator.pageMap[tmodel.oid] === tmodel.allChildrenList) {
+            BracketGenerator.release(tmodel);
+        }
 
-        if (tmodel.hasDom() && !this.lists.deletedDom.includes(tmodel)) {
+        if (tmodel.$dom && !this.lists.deletedDom.includes(tmodel)) {
             this.lists.deletedDom.push(tmodel);
         }
 
         for (const child of tmodel.getChildren()) {
             if (!child.isLightweightChild) {
-                this.addDeletedTree(child);
+                this.addDeletedTree(child, members);
             }
         }
     }

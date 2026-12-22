@@ -23,7 +23,17 @@ class AnimationManager {
 
         batch.frames.sort((a, b) => a.keyTime - b.keyTime);
  
+        let continuedSteps;
         if (tmodel.lastBatch) {
+            // Rebuilding a shared effect for a $ follower must not replay
+            // its source's last step and restart the follower indefinitely.
+            continuedSteps = new Map();
+            for (const key of tmodel.getAnimatingTargets()) {
+                const previous = this.recordMap.get(this.getRecordId(tmodel, key));
+                if (previous && !batch.keyMap[previous.cleanKey] && AnimationUtil.isCurrentRecord(previous)) {
+                    continuedSteps.set(key, previous.lastFireOnStepKey);
+                }
+            }
             const cutTime = Math.min(TUtil.now() - tmodel.lastBatch.startTime, tmodel.lastBatch.totalDuration);
 
             tmodel.lastBatch = this.cutLastBatch(tmodel, tmodel.lastBatch, cutTime);
@@ -114,6 +124,7 @@ class AnimationManager {
                 frames: this.collectFramesForKey(batch, cleanKey),
                 status: 'playing',
                 needsFireOnStep: true,
+                lastFireOnStepKey: continuedSteps?.get(originalKey),
                 hooks,
                 targetValueEpoch: batch.targetValueEpochs?.[originalKey]
             };    
@@ -164,7 +175,7 @@ class AnimationManager {
         this.animate(tmodel, AnimationUtil.emptyBatch(), AnimationUtil.getAnimationHooks(), keySet);
     }
 
-    finalizeAnimation(anim) {
+    finalizeAnimation(anim, commitStyle = true) {
         let finalized = false;
         
         for (const [recId, rec] of this.recordMap) {
@@ -192,7 +203,9 @@ class AnimationManager {
             }
 
             this.completeRecord(tmodel, rec, cleanKey, originalKey);
-            TModelUtil.commitAnimatedStyles(tmodel, new Set([originalKey]));
+            if (commitStyle) {
+                TModelUtil.commitAnimatedStyles(tmodel, new Set([originalKey]));
+            }
 
             if (!tmodel.hasAnimatingTargets()) {
                 tmodel.lastBatch = undefined;
@@ -627,6 +640,22 @@ class AnimationManager {
             return false;
         }
 
+        // Finish through the normal end hooks while the records still own their keys.
+        // Detaching them first loses the destination and the dependent $$ chain.
+        if (mode === "finish") {
+            const animations = new Set();
+            for (const record of records) {
+                if (record.status !== "detached") {
+                    record.status = "done";
+                    animations.add(record.anim);
+                }
+            }
+            for (const animation of animations) {
+                this.finalizeAnimation(animation, commitStyle);
+            }
+            return true;
+        }
+
         const keys = new Set();
         const animations = new Set();
 
@@ -656,7 +685,13 @@ class AnimationManager {
 
         tmodel.clearAnimatingMap();
 
-        this.applyCanceledTargetMode(tmodel, keys, mode);
+        if (mode === "resume") {
+            for (const key of keys) {
+                if (tmodel.targetValues[key]) {
+                    tmodel.setTargetStatus(key, "updating");
+                }
+            }
+        }
 
         tmodel.lastBatch = undefined;
         tmodel.waapiBatch = undefined;
@@ -666,39 +701,6 @@ class AnimationManager {
         return true;
     }
     
-    applyCanceledTargetMode(tmodel, keys, mode) {
-        for (const key of keys) {
-            const targetValue = tmodel.targetValues[key];
-
-            if (!targetValue) {
-                continue;
-            }
-
-            if (mode === "resume") {
-                tmodel.setTargetStatus(key, "updating");
-                continue;
-            }
-
-            if (mode === "finish") {
-                this.finishCanceledTarget(tmodel, key);
-                continue;
-            }
-        }
-    }
-    
-    finishCanceledTarget(tmodel, key) {
-        const record = this.recordMap.get(this.getRecordId(tmodel, key));
-
-        if (!record || !AnimationUtil.isCurrentRecord(record)) {
-            return;
-        }
-
-        this.completeRecord(tmodel, record, record.cleanKey, key);
-
-        tmodel.removeFromAnimatingMap(key);
-        record.hooks.fireOnEnd(tmodel, key);
-    }
-
     fillCutFrameFromRecords(tmodel, cutFrame, cutTime, totalDuration) {
         const progress = totalDuration > 0 ? TUtil.limit(cutTime / totalDuration, 0, 1) : 1;
 

@@ -12,6 +12,7 @@ class ParticleRenderer3D {
         this.depthHeight = 0;
         this.pipelines = undefined;
         this.bindGroup = undefined;
+        this.boundTexture = undefined;
     }
 
     static identity() {
@@ -180,8 +181,9 @@ class ParticleRenderer3D {
             if (!visible || !(opacity > 0)) {
                 continue;
             }
-            const color = this.renderer.getBackgroundColor(values.backgroundColor ?? values.background);
-            if (!(color[3] > 0)) {
+            const fragment = this.renderer.getExplodeImageFragment(child, index);
+            const color = fragment ? undefined : this.renderer.getBackgroundColor(values.backgroundColor ?? values.background);
+            if (!fragment && !(color[3] > 0)) {
                 continue;
             }
             let matrix = this.getWorldMatrix(child);
@@ -191,8 +193,9 @@ class ParticleRenderer3D {
             const depth = Math.max(0, Number(values.depth) || 0);
             const center = ParticleRenderer3D.point(matrix, width / 2, height / 2, depth / 2);
             const radius = Number(values.borderRadius) || 0;
-            const item = { matrix, color, width, height, depth, radius, opacity, z: center.z, index };
-            if (color[3] * opacity >= 0.999) {
+            const item = { matrix, color, fragment, width, height, depth, radius, opacity, z: center.z, index };
+            // An image may have transparent pixels. Blend it without writing depth.
+            if (!fragment && color[3] * opacity >= 0.999) {
                 opaque.push(item);
             } else {
                 transparent.push(item);
@@ -215,6 +218,8 @@ class ParticleRenderer3D {
                 center: vec2f,
             }
             @group(0) @binding(0) var<uniform> camera: Camera;
+            @group(0) @binding(1) var explodeSampler: sampler;
+            @group(0) @binding(2) var explodeTexture: texture_2d<f32>;
 
             struct VertexOut {
                 @builtin(position) position: vec4f,
@@ -223,12 +228,14 @@ class ParticleRenderer3D {
                 @location(2) size: vec2f,
                 @location(3) radius: f32,
                 @location(4) opacity: f32,
+                @location(5) sourceUv: vec2f,
+                @location(6) @interpolate(flat) textured: f32,
             }
 
             @vertex fn vertexMain(
                 @location(0) m0: vec4f, @location(1) m1: vec4f,
                 @location(2) m2: vec4f, @location(3) m3: vec4f,
-                @location(4) color: vec4f, @location(5) geometry: vec4f, @location(6) boxInfo: vec4f,
+                @location(4) paint: vec4f, @location(5) geometry: vec4f, @location(6) boxInfo: vec4f,
                 @builtin(vertex_index) vertexIndex: u32
             ) -> VertexOut {
                 let corners = array<vec2f, 6>(
@@ -254,7 +261,7 @@ class ParticleRenderer3D {
                 }
                 let world = mat4x4f(m0, m1, m2, m3) * vec4f(point, 1.0);
                 let focal = max(camera.focal, 10.0);
-                let w = max(0.02, 1.0 - world.z / focal);
+                let w = 1.0 - world.z / focal;
                 let relative = world.xy - camera.center;
                 let center = camera.center - camera.offset;
                 let clip = vec2f(
@@ -262,13 +269,17 @@ class ParticleRenderer3D {
                     -relative.y * 2.0 / camera.viewport.y + (1.0 - center.y * 2.0 / camera.viewport.y) * w
                 );
                 var output: VertexOut;
-                let nearPlane = 200.0;
-                let farPlane = 50000.0;
-                let viewDistance = max(1.0, focal - world.z);
-                let depthValue = farPlane * (viewDistance - nearPlane) / ((farPlane - nearPlane) * viewDistance);
-                output.position = vec4f(clip, depthValue * w, w);
+                // Clip in homogeneous coordinates, including faces crossing
+                // the camera. Keep the z=0 plane visible at short focal lengths.
+                let nearPlane = min(200.0, focal * 0.02);
+                let farPlane = max(50000.0, focal * 2.0);
+                let clipDepth = (w - nearPlane / focal) * farPlane / (farPlane - nearPlane);
+                output.position = vec4f(clip, clipDepth, w);
                 output.local = local;
-                output.color = vec4f(color.rgb * lighting, color.a);
+                output.textured = boxInfo.y;
+                output.sourceUv = mix(paint.xy, paint.zw, uv);
+                let tint = select(paint, vec4f(1.0), boxInfo.y > 0.5);
+                output.color = vec4f(tint.rgb * lighting, tint.a);
                 output.size = size;
                 output.radius = select(geometry.z, 0.0, depth > 0.0);
                 output.opacity = geometry.w;
@@ -286,8 +297,12 @@ class ParticleRenderer3D {
                 if (coverage <= 0.0) {
                     discard;
                 }
-                let alpha = input.color.a * input.opacity * coverage;
-                return vec4f(input.color.rgb * alpha, alpha);
+                var color = input.color;
+                if (input.textured > 0.5) {
+                    color *= textureSampleLevel(explodeTexture, explodeSampler, input.sourceUv, 0.0);
+                }
+                let alpha = color.a * input.opacity * coverage;
+                return vec4f(color.rgb * alpha, alpha);
             }
         ` });
         const format = this.renderer.format;
@@ -303,7 +318,11 @@ class ParticleRenderer3D {
             ]
         }];
         const groupLayout = this.device.createBindGroupLayout({
-            entries: [{ binding: 0, visibility: globalThis.GPUShaderStage.VERTEX, buffer: { type: 'uniform' } }]
+            entries: [
+                { binding: 0, visibility: globalThis.GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: globalThis.GPUShaderStage.FRAGMENT, sampler: {} },
+                { binding: 2, visibility: globalThis.GPUShaderStage.FRAGMENT, texture: {} }
+            ]
         });
         const pipelineLayout = this.device.createPipelineLayout({ bindGroupLayouts: [groupLayout] });
         const create = writeDepth => this.device.createRenderPipeline({
@@ -325,10 +344,23 @@ class ParticleRenderer3D {
         this.uniformBuffer = this.device.createBuffer({
             size: 32, usage: globalThis.GPUBufferUsage.UNIFORM | globalThis.GPUBufferUsage.COPY_DST
         });
+    }
+
+    ensureBindGroup() {
+        // Capture can finish after the first frame or replace a previous burst.
+        const { explodeTexture, explodeSampler } = this.renderer;
+        if (this.bindGroup && this.boundTexture === explodeTexture) {
+            return;
+        }
         this.bindGroup = this.device.createBindGroup({
-            layout: groupLayout,
-            entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }]
+            layout: this.pipelines.opaque.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.uniformBuffer } },
+                { binding: 1, resource: explodeSampler },
+                { binding: 2, resource: explodeTexture.createView() }
+            ]
         });
+        this.boundTexture = explodeTexture;
     }
 
     ensureDepthTexture() {
@@ -347,11 +379,16 @@ class ParticleRenderer3D {
     getBuffer(items) {
         const data = new Float32Array(items.length * 28);
         for (let i = 0; i < items.length; i++) {
-            const { matrix, color, width, height, depth, radius, opacity } = items[i];
+            const { matrix, color, fragment, width, height, depth, radius, opacity } = items[i];
             const offset = i * 28;
             data.set(matrix, offset);
-            data.set(color, offset + 16);
-            data.set([width, height, radius, opacity, depth, 0, 0, 0], offset + 20);
+            // Share the existing four paint floats between RGBA and UV bounds.
+            if (fragment) {
+                this.renderer.writeExplodeUV(data, offset + 16, fragment);
+            } else {
+                data.set(color, offset + 16);
+            }
+            data.set([width, height, radius, opacity, depth, fragment ? 1 : 0, 0, 0], offset + 20);
         }
         if (data.byteLength > this.bufferSize) {
             this.buffer?.destroy();
@@ -368,6 +405,7 @@ class ParticleRenderer3D {
 
     encode(commandEncoder, view) {
         this.ensureResources();
+        this.ensureBindGroup();
         this.ensureDepthTexture();
         const owner = this.renderer;
         const bounds = owner.canvasBounds ?? owner.getParticleBounds();
@@ -415,6 +453,7 @@ class ParticleRenderer3D {
         this.depthTexture = undefined;
         this.pipelines = undefined;
         this.bindGroup = undefined;
+        this.boundTexture = undefined;
     }
 }
 

@@ -34,7 +34,19 @@ class TargetExecutor {
         // Its original numeric index may become stale while awaiting a target.
         const currentIndex = () => runtime.tmodel.childRuntimeStates.indexOf(state);
         const canContinue = () => !runtime.disposed && !state.cancelled && currentIndex() >= 0;
-        let next = mode === "main" ? (state.nextTargetIndex ?? startIndex) : startIndex;
+        // A linked $ runs on changes to its source. Its source owns the whole
+        // chain, including the last pending reaction, before $$ can advance.
+        const afterTarget = position => {
+            while (program[position]?.hasReactiveFollower) { position++; }
+            return position + 1;
+        };
+        const skipInactive = position => {
+            if (program[position]?.mode === "inactive") {
+                do { position++; } while (position < program.length && program[position].mode !== "immediate");
+            }
+            return position;
+        };
+        let next = mode === "main" ? skipInactive(state.nextTargetIndex ?? startIndex) : startIndex;
 
         if (mode === "main") {
             // All leading immediate targets begin together. The first
@@ -42,7 +54,8 @@ class TargetExecutor {
             const immediate = [];
             while (canContinue() && next < program.length &&
                     program[next].mode === "immediate") {
-                const targetIndex = next++;
+                const targetIndex = next;
+                next = skipInactive(afterTarget(next));
                 state.nextTargetIndex = next;
                 immediate.push(runtime.runTarget(
                     currentIndex(), program[targetIndex], targetIndex, sequenceId
@@ -66,7 +79,7 @@ class TargetExecutor {
             if (!completed || !canContinue()) {
                 return false;
             }
-            next++;
+            next = afterTarget(next);
         } else if (mode !== "continuation") {
             throw new Error(`Unknown compiled target sequence mode: ${mode}`);
         }
@@ -75,8 +88,10 @@ class TargetExecutor {
             if (mode !== "main" && program[next].mode !== "deferred") {
                 break;
             }
-            const targetIndex = next++;
+            const targetIndex = next;
+            next = afterTarget(next);
             if (mode === "main") {
+                next = skipInactive(next);
                 state.nextTargetIndex = next;
             }
             const completed = await runtime.runTarget(
@@ -130,8 +145,38 @@ class TargetExecutor {
             owners.get(targetName) !== ownership ||
             (owner && child.targetValues[runtimeTarget.imperativeKey] !== owner);
 
+        const target = runtimeTarget.target;
+        if (runtimeTarget.hasReactiveFollower) {
+            const follower = runtime.tmodel.childRuntimePrograms[index][targetIndex + 1];
+            // Keep promises on the live owner, outside the serializable child state.
+            // Coalesce changes while a slower follower is running.
+            const updateFollower = async () => {
+                ownership.running = true;
+                try {
+                    do {
+                        ownership.pending = false;
+                        await runtime.runTarget(child.index, follower, targetIndex + 1, sequenceId);
+                    } while (ownership.pending && !isCancelled());
+                } catch (error) {
+                    ownership.error = error;
+                } finally {
+                    ownership.running = false;
+                }
+            };
+            ownership.react = () => {
+                if (ownership.running) {
+                    ownership.pending = true;
+                } else {
+                    ownership.reaction = updateFollower();
+                }
+            };
+        }
+
         try {
             while (!isCancelled()) {
+                if (runtimeTarget.mode === "reactive") {
+                    runtime.prepareChildCallback(child, runtimeTarget);
+                }
                 if (runtime.isIntervalTarget(runtimeTarget)) {
                     await runtime.runIntervalTarget(child.index, runtimeTarget, targetIndex, sequenceId, isCancelled);
                 } else if (runtimeTarget.renderable) {
@@ -153,6 +198,21 @@ class TargetExecutor {
 
             if (isCancelled()) {
                 return false;
+            }
+            if (ownership.react) {
+                // A constant result, interval or void function may have no changed frame.
+                if (!ownership.reaction) { ownership.react(); }
+                await ownership.reaction;
+                if (ownership.error) { throw ownership.error; }
+                if (isCancelled()) { return false; }
+            }
+            if (!runtimeTarget.imperativeKey && typeof target.onComplete === "function") {
+                runtime.prepareChildCallback(child, runtimeTarget);
+                const { pending } = runtime.invokeChildFunction(child, target, target.onComplete);
+                if (pending?.length) {
+                    await Promise.all(pending);
+                }
+                if (isCancelled()) { return false; }
             }
             if (!sequenceId.startsWith("imperative:") && runtime.isTargetInLoop(runtimeTarget, child)) {
                 runtime.queueLoop(child.index, targetIndex);

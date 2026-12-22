@@ -38,6 +38,7 @@ class EventListener {
         this.start1 = undefined;
         this.end0 = undefined;
         this.end1 = undefined;
+        this.gestureOwner = undefined;
         this.touchCount = 0;
         this.canFindHandlers = true;
         
@@ -81,7 +82,7 @@ class EventListener {
         this.windowScrollX = window.scrollX | 0;
         this.windowScrollY = window.scrollY | 0;
         
-        this.containerScrollEndTimer = 0;
+        this.containerScrollEnds = new Map();
         
         this.scrollEndTimeStamp = {
             x: 0,
@@ -197,6 +198,56 @@ class EventListener {
                 }
             }); 
         });
+    }
+
+    detachScope({ members, ids }) {
+        // Listener keys end in "event dom" or "event win". A window
+        // listener is shared by all models registered for the same event.
+        const matches = key => ids.has(key.slice(0, key.lastIndexOf(' ', key.lastIndexOf(' ') - 1)));
+        const retained = new Set();
+        const removed = new Map();
+        for (const [key, entry] of Object.entries(this.attachedEventMap)) {
+            const { $dom, event, capture } = entry;
+            const win = key.endsWith(" win");
+            if (!matches(key)) {
+                if (win) { retained.add(event); }
+                continue;
+            }
+            if (win) { removed.set(event, entry); }
+            else { $dom.detachEvent(event, this.bindedHandleEvent, capture); }
+            delete this.attachedEventMap[key];
+        }
+        for (const [event, { $dom, capture }] of removed) {
+            if (!retained.has(event)) { $dom.detachEvent(event, this.bindedHandleEvent, capture); }
+        }
+        for (const key of Object.keys(this.eventTargetMap)) {
+            if (matches(key)) { delete this.eventTargetMap[key]; }
+        }
+
+        if (members.has(this.currentHandlers.gestureTarget)) {
+            this.releaseGesture();
+            this.clearStart();
+            this.clearTouch();
+            this.canFindHandlers = true;
+        }
+        for (const [name, model] of Object.entries(this.currentHandlers)) {
+            if (members.has(model)) { this.currentHandlers[name] = null; }
+        }
+        for (const model of members) {
+            this.hovered.delete(model.oid);
+            this.priorityEventTModels.delete(model);
+            const pending = this.containerScrollEnds.get(model);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.containerScrollEnds.delete(model);
+            }
+        }
+        this.eventQueue = this.eventQueue.filter(event => !members.has(event.tmodel));
+        if (members.has(this.lastEvent?.tmodel)) { this.lastEvent = undefined; }
+        if (members.has(this.currentEventTModel)) {
+            this.currentEventTModel = undefined;
+            this.currentOriginalEvent = undefined;
+        }
     }
 
     detachAll() {
@@ -351,7 +402,6 @@ class EventListener {
 
             this.currentHandlers.start = undefined;
             this.currentHandlers.endCandidate = undefined;
-            this.currentHandlers.gestureTarget = undefined;
         }
 
        this.currentEventName = lastEvent.eventName;
@@ -437,6 +487,78 @@ class EventListener {
         this.handleEvent(event, false, true);
     }
     
+    claimGesture(event, inputType) {
+        this.gestureOwner = { inputType, pointerId: event.pointerId, pointerType: event.pointerType };
+        if (inputType === 'touch') {
+            // A second finger can land outside the element that owns the gesture.
+            this.$document.addEvent('touchstart', this.bindedParentHandleEvent, true);
+        }
+    }
+
+    // Keep the original handlers when contacts join or leave. The next move
+    // measures displacement from the new finger or span, not the previous pair.
+    resetGestureContacts(event) {
+        this.clearEnd();
+        this.clearTouch();
+        this.touchCount = this.countTouches(event) || 1;
+        this.start0 = this.getTouch(event);
+        this.start1 = this.touchCount > 1 ? this.getTouch(event, 1) : undefined;
+        this.cursor.x = this.start0.x;
+        this.cursor.y = this.start0.y;
+        this.swipeStartX = this.start0.x - (this.currentHandlers.swipe?.getX() ?? 0);
+        this.swipeStartY = this.start0.y - (this.currentHandlers.swipe?.getY() ?? 0);
+        if (this.touchCount > 1) {
+            this.maxPointerMoveDistance = EventListener.CLICK_MOVE_THRESHOLD;
+        }
+    }
+
+    releaseGesture() {
+        if (this.gestureOwner) {
+            this.detachDocumentEvents('documentDragEvents');
+            this.$document.detachEvent('touchstart', this.bindedParentHandleEvent, true);
+            this.gestureOwner = undefined;
+            this.currentHandlers.gestureTarget = undefined;
+        }
+        this.touchCount = 0;
+        this.clearEnd();
+    }
+
+    shouldProcessEvent(event, { inputType, eventType, eventName }) {
+        const owner = this.gestureOwner;
+        if (!owner || eventName === 'blur') {
+            return true;
+        }
+
+        // Wheel and compatibility clicks share the cursor/deltas with drags.
+        if (eventType === 'wheel' || eventType === 'click') {
+            return false;
+        }
+        if (eventType !== 'start' && eventType !== 'move' && eventType !== 'end' && eventType !== 'cancel') {
+            return true;
+        }
+
+        // Some browsers send pointerdown before touchstart. Promote that
+        // touch pointer once the browser supplies the full list of contacts.
+        if (eventName === 'touchstart' && owner.pointerType === 'touch') {
+            this.claimGesture(event, inputType);
+        } else if (inputType !== owner.inputType) {
+            return false;
+        }
+        if (inputType === 'pointer' && (event.pointerId !== owner.pointerId || event.pointerType !== owner.pointerType)) {
+            return false;
+        }
+
+        if (inputType === 'touch' && eventType !== 'move' && this.countTouches(event) > 0) {
+            if (event.cancelable && this.preventDefault(this.currentHandlers.gestureTarget, eventName)) {
+                event.preventDefault();
+            }
+            this.resetGestureContacts(event);
+            event.stopPropagation();
+            return false;
+        }
+        return eventType !== 'start';
+    }
+
     handleEvent(event, isDocEvent, isWindowEvent) {
         if (!event) {
             return;
@@ -450,7 +572,7 @@ class EventListener {
 
         const eventItem = this.allEvents[normalizedName];
                                        
-        if (!eventItem) {
+        if (!eventItem || !this.shouldProcessEvent(event, eventItem)) {
             return;
         }
               
@@ -463,7 +585,7 @@ class EventListener {
         const now = TUtil.now();
                 
         let tmodel;
-        if (eventType === 'move' && this.touchCount > 0 && this.currentHandlers.gestureTarget) {
+        if (this.gestureOwner && (eventType === 'move' || eventType === 'end' || eventType === 'cancel')) {
             tmodel = this.currentHandlers.gestureTarget;
         } else {
             tmodel = this.getTModelFromEvent(event);
@@ -477,8 +599,9 @@ class EventListener {
            
             const isTerminal = (eventType === 'end' || eventType === 'cancel' || eventType === 'start');
 
-
-            const isDuplicateInput = eventType === lastEventItem.eventType && now - lastTimeStamp < 60 &&
+            // Gesture input is already filtered by owner. Only use the time
+            // window for unowned events such as hover.
+            const isDuplicateInput = !this.gestureOwner && eventType === lastEventItem.eventType && rate < 60 &&
                 inputType && lastEventItem.inputType && lastEventItem.inputType !== inputType &&
                 eventOrder > lastEventItem.order;
 
@@ -529,40 +652,24 @@ class EventListener {
         switch (eventName) {
             case 'mousedown':
             case 'touchstart':
+                this.claimGesture(event, inputType);
                 this.maxPointerMoveDistance = 0;
-                
-                this.clearStart();
-                this.clearEnd();
-                this.clearTouch();
                 this.eventQueue.length = 0;
                 this.eventQueue.push(this.lastEvent);
-
-                this.touchCount = this.countTouches(event) || 1;
 
                 if (this.preventDefault(tmodel, eventName) && event.cancelable) {
                     event.preventDefault();
                 }
-                
-                this.start0 = this.getTouch(event);
-                this.start1 = this.getTouch(event, 1);
-                
-                this.cursor.x = this.start0.x;
-                this.cursor.y = this.start0.y;
-                
+
                 this.currentHandlers.gestureTarget = tmodel;
                 this.findEventHandlers(newEvent);
                 this.canFindHandlers = false;
-               
-                this.swipeStartX = this.start0.x - (this.currentHandlers.swipe?.getX() ?? 0);
-                this.swipeStartY = this.start0.y - (this.currentHandlers.swipe?.getY() ?? 0);
-                
+                this.resetGestureContacts(event);
                 event.stopPropagation();
-                
-                this.detachDocumentEvents('documentDragEvents');
+
                 this.attachDocumentEvents('documentDragEvents');
-   
                 break;
-                
+
             case 'mousemove':   
             case 'touchmove': {
                 touch = this.getTouch(event);
@@ -589,17 +696,12 @@ class EventListener {
             }
             case 'mouseup':
             case 'touchend':
-                this.detachDocumentEvents('documentDragEvents');
-
                 if (this.preventDefault(tmodel, eventName) && event.cancelable) {
                     event.preventDefault();
                 }
                 
                 this.end(event);
-                                
-                this.clearEnd();
-                this.touchCount = 0;
-                
+                this.releaseGesture();
                 event.stopPropagation();
                 break;                             
                 
@@ -622,7 +724,6 @@ class EventListener {
                 this.clearEnd();
                 this.clearStart();
                 this.maxPointerMoveDistance = 0;
-                this.touchCount = 0;
                 event.stopPropagation();
                 break;
             } 
@@ -632,40 +733,34 @@ class EventListener {
                     event.preventDefault();
                     event.stopPropagation();
                 }
-                this.touchCount = 0;
                 this.wheel(event);
                 break;
 
             case 'mouseleave':
                 if (isDocEvent && this.touchCount > 0) {
-                    this.detachDocumentEvents('documentDragEvents');
-
                     touch = this.getTouch(event);
                     this.cursor.x = touch.x;
                     this.cursor.y = touch.y;
-
                     this.end(event);
-
-                    this.clearEnd();
-                    this.touchCount = 0; 
-
-                    event.stopPropagation(); 
+                    this.releaseGesture();
+                    this.canFindHandlers = true;
+                    event.stopPropagation();
                 }
-                              
                 break;
-                
+
+            case 'blur':
             case 'mousecancel':
             case 'touchcancel':
-                this.canFindHandlers = true;                
-                this.detachDocumentEvents('documentDragEvents');
+                if (!this.gestureOwner) {
+                    break;
+                }
+                this.canFindHandlers = true;
+                this.releaseGesture();
                 this.clearStart();
-                this.clearEnd();
                 this.clearTouch();
                 this.maxPointerMoveDistance = 0;
-                this.touchCount = 0;
-                event.stopPropagation(); 
-                
-                break;                
+                event.stopPropagation();
+                break;
 
             case 'key':
                 this.currentTouch.key = event.which || event.keyCode;
@@ -690,14 +785,6 @@ class EventListener {
                 break;
 
             case 'scroll':
-                clearTimeout(this.containerScrollEndTimer);
-
-                this.containerScrollEndTimer = setTimeout(() => {
-                    this.queueContainerScrollEndEvent('x', tmodel);
-                    this.queueContainerScrollEndEvent('y', tmodel);
-                    this.containerScrollEndTimer = 0;
-                }, 450);
-                
                 if (isWindowEvent) {
                     this.windowEpoch++;
                     this.windowScrollX = window.scrollX | 0;
@@ -710,12 +797,16 @@ class EventListener {
                     const scrollTop = tmodel.$dom.getScrollTop();
                     const scrollLeft = tmodel.$dom.getScrollLeft();
 
-                    if (tmodel.getScrollTop() !== scrollTop) {
+                    const movedX = tmodel.getScrollLeft() !== scrollLeft;
+                    const movedY = tmodel.getScrollTop() !== scrollTop;
+                    if (movedX) {
+                        tmodel.val('scrollLeft', scrollLeft);
+                    }
+                    if (movedY) {
                         tmodel.val('scrollTop', scrollTop);
                     }
-
-                    if (tmodel.getScrollLeft() !== scrollLeft) {
-                        tmodel.val('scrollLeft', scrollLeft);
+                    if (movedX || movedY) {
+                        this.scheduleContainerScrollEnd(tmodel, movedX, movedY);
                     }
 
                     tmodel.visibilityDirty = true;
@@ -756,10 +847,32 @@ class EventListener {
         getRunScheduler().schedule(0, eventType);
     }
 
+    scheduleContainerScrollEnd(tmodel, movedX, movedY) {
+        // Independent panes can scroll in the same frame. Remember which
+        // axes changed during each pane's burst until its own quiet period.
+        const pending = this.containerScrollEnds.get(tmodel) ?? {};
+        clearTimeout(pending.timer);
+        pending.x ||= movedX;
+        pending.y ||= movedY;
+        pending.timer = setTimeout(() => {
+            this.containerScrollEnds.delete(tmodel);
+            if (!tmodel.hasDom() || !tmodel.$dom.element.isConnected) {
+                return;
+            }
+            if (pending.x) {
+                this.queueContainerScrollEndEvent('x', tmodel);
+            }
+            if (pending.y) {
+                this.queueContainerScrollEndEvent('y', tmodel);
+            }
+        }, 450);
+        this.containerScrollEnds.set(tmodel, pending);
+    }
+
     queueContainerScrollEndEvent(axis, tmodel) {
         const eventType = axis === 'x' ? 'containerscrollleftend' : 'containerscrolltopend';
 
-        this.removeScrollEndEvents(axis);
+        this.eventQueue = this.eventQueue.filter(e => e.eventType !== eventType || e.tmodel !== tmodel);
 
         this.eventQueue.push({
             eventName: eventType,
@@ -773,20 +886,15 @@ class EventListener {
 
         this.eventEpoch++;
 
-        getLocationManager().domIslandSet.forEach(t => {
-            t.markEventDirty();
-            t.markLayoutDirty(eventType);
-        });
+        tmodel.markEventDirty();
+        tmodel.markLayoutDirty(eventType);
 
         getRunScheduler().schedule(0, eventType);
     } 
     
     removeScrollEndEvents(axis) {
-        const types = axis === 'x'
-            ? new Set(['scrollleftend', 'containerscrollleftend'])
-            : new Set(['scrolltopend', 'containerscrolltopend']);
-
-        this.eventQueue = this.eventQueue.filter(event => !types.has(event.eventType));
+        const type = axis === 'x' ? 'scrollleftend' : 'scrolltopend';
+        this.eventQueue = this.eventQueue.filter(event => event.eventType !== type);
     }
 
     resizeRoot() {
@@ -845,12 +953,11 @@ class EventListener {
     }
 
     clearAll() {
+        this.releaseGesture();
         this.clearStart();
-        this.clearEnd();
         this.clearTouch();
         this.eventQueue.length = 0;
         this.priorityEventTModels.clear();
-        this.touchCount = 0; 
         this.canFindHandlers = true;
         this.lastEvent = undefined;
         this.attachedEventMap = {};
@@ -858,8 +965,10 @@ class EventListener {
         this.swipeStartX = 0;
         this.swipeStartY = 0;
         this.hovered.clear(); 
-        clearTimeout(this.containerScrollEndTimer);
-        this.containerScrollEndTimer = 0;
+        for (const pending of this.containerScrollEnds.values()) {
+            clearTimeout(pending.timer);
+        }
+        this.containerScrollEnds.clear();
         this.scrollEndTimeStamp.x = 0;
         this.scrollEndTimeStamp.y = 0;
         this.maxPointerMoveDistance = 0;
@@ -1089,7 +1198,7 @@ class EventListener {
     }
 
     countTouches(event) {
-        return event.touches?.length || event.originalEvent?.touches?.length;
+        return event.touches?.length ?? event.originalEvent?.touches?.length;
     }
 
     getTouch(event, index = 0) {

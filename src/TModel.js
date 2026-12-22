@@ -219,6 +219,9 @@ class TModel extends BaseModel {
     getChildren() { 
         const state = this.state();
 
+        if (state.deletedChildren?.length || state.addedChildren?.length || state.movedChildren?.length) {
+            VisibilityUtil.invalidateBounds(this);
+        }
         if (state.deletedChildren?.length > 0) {
             this.deletedChildren.forEach(child => {                
                 if (this.allChildrenMap[child.oid]) {
@@ -270,6 +273,14 @@ class TModel extends BaseModel {
                     return;
                 }
                 
+                // A single move uses the final index, just like the bracket
+                // insertion. Removing the old copy afterwards shifts it left.
+                if (this.movedChildren.length === 1 && currentIndex >= 0) {
+                    this.allChildrenList.splice(currentIndex, 1);
+                    this.allChildrenList.splice(index, 0, child);
+                    return;
+                }
+
                 if (additionMap[child.oid]) {
                     delete additionMap[child.oid];
                 }
@@ -312,29 +323,22 @@ class TModel extends BaseModel {
         this.markLayoutDirty("removeChildren");
 
         const manager = getManager();
-
         for (const child of children) {
             TargetUtil.resetBeforeDeletion(child);
-            child.cancelAnimation();
-
-            delete manager.visibleOidMap[child.oid];
-            delete manager.preservedDomMap[child.oid];
-
-            manager.domPolicyMap.delete(child.oid);
-            manager.deletedTModelRoots.delete(child);
+            manager.markTModelDeleted(child);
         }
 
-        if (this.hasDom()) {
+        // Preserve the host canvas when a mixed DOM/GPU container is reused.
+        if (this.hasDom() && !this.hasGpuPresentation?.()) {
             this.$dom.deleteAll();
-        }
-
-        for (const child of children) {
-            manager.resetTModelDom(child);
         }
 
         TModel.visibilityEpoch++;
         this.allChildrenList = [];
         this.allChildrenMap = {};
+        this.childrenUpdateFlag = true;
+        getLocationManager().calcChildren(this);
+        getRunScheduler().schedule(1, 'removeChildren-' + this.oid);
 
         this.clearUpdatingChildren();
         this.clearActiveChildren();
@@ -412,6 +416,13 @@ class TModel extends BaseModel {
     }
     
     markLayoutDirty(key, tmodel = this) {
+        if (tmodel === this) {
+            if ((key === "update" && this.type === "BI") || key === "removeChildren") {
+                VisibilityUtil.invalidateBounds(this);
+            } else if (key === "contentWidthHeight" || key === "islandDimensions") {
+                VisibilityUtil.geometryChanged(this);
+            }
+        }
         if (!this.dirtyLayout) {
             this.dirtyLayout = { oids: {}, count: 0 };
         }
@@ -556,6 +567,9 @@ class TModel extends BaseModel {
     }
     
     delVal(key) {
+        if (VisibilityUtil.affectsBounds(key)) {
+            VisibilityUtil.geometryChanged(this);
+        }
         this.markLayoutDirty(`del-${key}`);
         if (key === 'isVisible' || key === 'viewportIsVisible') { TModel.visibilityEpoch++; }
         if (key.startsWith('_')) {
@@ -585,6 +599,9 @@ class TModel extends BaseModel {
                     this._state.callbackTargets.delete(key);
                 }
                 actual[key] = value;
+                if (VisibilityUtil.affectsBounds(key)) {
+                    VisibilityUtil.geometryChanged(this);
+                }
                 if (key === 'isVisible' || key === 'viewportIsVisible') { TModel.visibilityEpoch++; }
                 this.markLayoutDirty(`val-${key}`);
             }
@@ -595,7 +612,7 @@ class TModel extends BaseModel {
     }
     
     lastVal(key) {
-        return this.lastActualValues[key];
+        return this.lastActualValues[TargetUtil.getTargetName(key)];
     }
     
     setActual(key, value) {
@@ -696,14 +713,22 @@ class TModel extends BaseModel {
             return !!this.val('managesOwnScroll');
         }
 
-        return !!this.allTargetMap['onScroll'] || !!this.allTargetMap['onScrollLeft'] || !!this.allTargetMap['onScrollTop'] 
+        const { overflow, overflowX = overflow, overflowY = overflow } = this.actualValues;
+        return overflowX === 'auto' || overflowX === 'scroll' || overflowY === 'auto' || overflowY === 'scroll'
+                || !!this.allTargetMap['onScroll'] || !!this.allTargetMap['onScrollLeft'] || !!this.allTargetMap['onScrollTop']
                 || !!this.allTargetMap['onContainerScroll']
                 || (this.$dom?.getScrollTop() ?? 0) !== 0 
                 || (this.$dom?.getScrollLeft() ?? 0) !== 0;
     }
     
     calcVisibility() {
-        return VisibilityUtil.calcVisibility(this);
+        const before = this.actualValues.viewportIsVisible;
+        const visible = VisibilityUtil.calcVisibility(this);
+        // Descendants may have cached an inherited hidden state earlier in this pass.
+        if (this.allChildrenList.length && before !== this.actualValues.viewportIsVisible) {
+            TModel.visibilityEpoch++;
+        }
+        return visible;
     }
     
     validateVisibilityInParent() {

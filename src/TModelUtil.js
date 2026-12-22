@@ -11,7 +11,37 @@ import { Easing } from "./Easing.js";
  * It provides helper functions for TModel.
  */
 class TModelUtil {
-    
+    // A virtualized list only mounts visible rows. Let the existing content
+    // slot preserve the layout extent even when the last row has no DOM.
+    static syncScrollExtent(tmodel) {
+        const dom = tmodel.$dom;
+        const { overflow, overflowX: x = overflow, overflowY: y = overflow } = tmodel.actualValues;
+        const scrollX = x === 'auto' || x === 'scroll';
+        const scrollY = y === 'auto' || y === 'scroll';
+        if ((!scrollX && !scrollY && !dom.hasScrollExtent) || dom.isNoSlotHost()) {
+            return;
+        }
+        const width = scrollX && tmodel.getContentWidth() > tmodel.getWidth() ? tmodel.getContentWidth() : 0;
+        const height = scrollY && tmodel.getContentHeight() > tmodel.getHeight() ? tmodel.getContentHeight() : 0;
+        if (!width && !height && !dom.hasScrollExtent) {
+            return;
+        }
+        dom.ensureSlotMode();
+        const slot = dom.findContentSlot();
+        if (!slot) {
+            return;
+        }
+        const minWidth = width ? width + 'px' : '';
+        const minHeight = height ? height + 'px' : '';
+        if (slot.style.minWidth !== minWidth) {
+            slot.style.minWidth = minWidth;
+        }
+        if (slot.style.minHeight !== minHeight) {
+            slot.style.minHeight = minHeight;
+        }
+        dom.hasScrollExtent = !!(width || height);
+    }
+
     static async restoreScroll(page) {
         const left = page.scrollLeft || 0;
         const top = page.scrollTop || 0;

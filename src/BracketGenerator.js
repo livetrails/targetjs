@@ -14,30 +14,60 @@ class BracketGenerator {
     static all = {};
 
     static generate(page, regenerate = false) {
-        let brackets = BracketGenerator.bracketMap[page.oid];
+        const { additions, deletions } = page.lastChildrenUpdate;
+        const brackets = BracketGenerator.bracketMap[page.oid];
+        // A batch of middle inserts shifts the ranges used by later inserts.
+        // Build once from the final order instead of reindexing after each row.
+        const firstNew = page.allChildrenList.length - additions.length;
+        const rebuildBatch = additions.length > 1 &&
+            additions.some(({ index, child }, i) => index !== firstNew + i || page.allChildrenList[index] !== child);
 
-        if (!brackets || BracketGenerator.pageMap[page.oid] !== page.allChildrenList || regenerate) {
+        if (!brackets || BracketGenerator.pageMap[page.oid] !== page.allChildrenList || regenerate || rebuildBatch) {
+            if (brackets) {
+                BracketGenerator.release(page);
+            }
             BracketGenerator.bracketMap[page.oid] = BracketGenerator.buildTreeBottomUp(page, page.getChildren());
             BracketGenerator.pageMap[page.oid] = page.allChildrenList;
         } else {
-            if (page.lastChildrenUpdate.deletions.length > 0) {
-                BracketGenerator.updateTreeOnDeletions(page, page.lastChildrenUpdate.deletions);
+            if (deletions.length) {
+                BracketGenerator.updateTreeOnDeletions(page, deletions);
                 BracketGenerator.reindexTree(page);
             }
-            
-            if (page.lastChildrenUpdate.additions.length > 0) {
-                BracketGenerator.updateTreeOnAdditions(page, page.lastChildrenUpdate.additions);              
-            }
-            
-            if (page.lastChildrenUpdate.deletions.length > 0 || page.lastChildrenUpdate.additions.length > 0) {
+            if (additions.length) {
+                BracketGenerator.updateTreeOnAdditions(page, additions);
                 BracketGenerator.reindexTree(page);
             }
         }
 
-        page.lastChildrenUpdate.additions.length = 0;
-        page.lastChildrenUpdate.deletions.length = 0;
-        
+        additions.length = 0;
+        deletions.length = 0;
         return BracketGenerator.bracketMap[page.oid];
+    }
+
+    static releaseBracket(bracket) {
+        for (const child of bracket.allChildrenList) {
+            if (child instanceof Bracket) {
+                BracketGenerator.releaseBracket(child);
+            } else if (child.bracket === bracket) {
+                child.bracket = undefined;
+            }
+        }
+        delete BracketGenerator.all[bracket.oid];
+        if (App.tmodelIdMap[bracket.oid] === bracket) {
+            delete App.tmodelIdMap[bracket.oid];
+        }
+    }
+
+    static release(page) {
+        const brackets = BracketGenerator.bracketMap[page.oid];
+        if (!brackets) {
+            return;
+        }
+        for (const bracket of brackets) {
+            BracketGenerator.releaseBracket(bracket);
+        }
+        delete BracketGenerator.bracketMap[page.oid];
+        delete BracketGenerator.pageMap[page.oid];
     }
 
     static updateTreeOnDeletions(page, deletions) {           
@@ -46,6 +76,12 @@ class BracketGenerator {
                 return;
             }
             
+            if (child instanceof Bracket) {
+                BracketGenerator.releaseBracket(child);
+            } else if (child.bracket === parent) {
+                child.bracket = undefined;
+            }
+
             if (child instanceof Bracket && child.parent === child.realParent) {
                 const topBrackets = BracketGenerator.bracketMap[page.oid];
                 const index = topBrackets.indexOf(child);
@@ -138,66 +174,29 @@ class BracketGenerator {
         const list = bracket.allChildrenList;
         const bracketSize = page.getBracketSize();
 
-        const chunks = [];
-        let startIndex = bracket.startIndex;
-
-        for (let i = 0; i < list.length; i += bracketSize) {
-            const chunk = list.slice(i, i + bracketSize);
-            const endIndex = startIndex + chunk.length;
-            const newBracket = BracketGenerator.createBracket(page, startIndex, endIndex, chunk);
-            newBracket.parent = bracket.parent;
-            
-            startIndex = newBracket.endIndex;
-            chunks.push(newBracket);
+        if (list.length <= bracketSize) {
+            return;
         }
-  
-        if (bracket.parent !== bracket.realParent) {
-            const index = bracket.parent.allChildrenList.indexOf(bracket);
-            if (index >= 0) {
-                bracket.parent.allChildrenList.splice(index, 1, ...chunks);
-            }
-            
-            BracketGenerator.markBracketDirty(bracket);
-            
-            if (bracket.parent.allChildrenList.length >= bracketSize) {
-                const rebuiltChildren = BracketGenerator.buildTreeBottomUp(page, bracket.parent.allChildrenList);          
-                bracket.parent.allChildrenList = rebuiltChildren;
-                                
-                bracket.parent.allChildrenList.forEach(child => {
-                    child.parent = bracket.parent;
-                                
-                    BracketGenerator.markBracketDirty(child);
-                });
-                
-                // Update grandparent relationships
-                if (bracket.parent.parent) {
-                    const parentIndex = bracket.parent.parent.allChildrenList.indexOf(bracket.parent);
-                    if (parentIndex >= 0) {
-                        bracket.parent.parent.allChildrenList.splice(parentIndex, 1, ...rebuiltChildren);
-                        bracket.parent.parent.allChildrenList.forEach(child => {
-                            child.parent = bracket.parent.parent;
-                        });
-                                        
-                    }
-                }
-            }           
-        } else {
-            const topBrackets = BracketGenerator.bracketMap[page.oid];
-            const index = topBrackets.indexOf(bracket);
-            if (index >= 0) {
-                topBrackets.splice(index, 1, ...chunks);
-            }
 
-            if (topBrackets.length > page.getBracketSize()) {
-                BracketGenerator.bracketMap[page.oid] = BracketGenerator.buildTreeBottomUp(page, topBrackets);
+        // Keep the existing left branch and propagate overflow one level
+        // at a time. Internal ranges count rows, not child brackets.
+        const overflow = list.splice(bracketSize);
+        const start = overflow[0] instanceof Bracket ? overflow[0].startIndex : bracket.startIndex + bracketSize;
+        const sibling = BracketGenerator.createBracket(page, start, bracket.endIndex, overflow);
+        bracket.endIndex = start;
+        const parent = bracket.parent;
+        sibling.parent = parent;
+        const siblings = parent === page ? BracketGenerator.bracketMap[page.oid] : parent.allChildrenList;
+        siblings.splice(siblings.indexOf(bracket) + 1, 0, sibling);
+        BracketGenerator.markBracketDirty(sibling);
+        if (siblings.length > bracketSize) {
+            if (parent === page) {
+                BracketGenerator.bracketMap[page.oid] = BracketGenerator.buildTreeBottomUp(page, siblings);
+            } else {
+                BracketGenerator.splitBracket(page, parent);
             }
         }
-        
-        chunks.forEach(chunk => BracketGenerator.markBracketDirty(chunk));
-        if (chunks[0].parent instanceof Bracket) {
-            BracketGenerator.markBracketDirty(chunks[0].parent);
-        }           
-   }
+    }
 
     static findOrCreateBracket(page, index, brackets = BracketGenerator.bracketMap[page.oid]) {
         for (const bracket of brackets) {

@@ -1,3 +1,4 @@
+import { VisibilityUtil } from "./VisibilityUtil.js";
 import { BracketGenerator } from "./BracketGenerator.js";
 import { TUtil } from "./TUtil.js";
 import { TargetUtil } from "./TargetUtil.js";
@@ -107,7 +108,19 @@ class LocationManager {
 
             container.adjustViewport();
             container.calcContentWidthHeight();
+            if (container.$dom && !container.gpuChildrenEnabled) {
+                TModelUtil.syncScrollExtent(container);
+            }
             container.markLayoutComplete?.(job.layoutEpoch);
+
+            // First layout can resolve positions or create descendants after
+            // their parent's visibility check. Revisit newly retained branches.
+            if (VisibilityUtil.needsBoundsRefresh(container)) {
+                this.calculateVisibility(container);
+                if (container.isNowVisible) {
+                    this.calcQueued = true;
+                }
+            }
                         
             this.retryPendingTargets(container);
 
@@ -274,19 +287,14 @@ class LocationManager {
                 if (child.targets['onVisibleChildrenChange'] && !this.visibleChildrenLengthMap[child.oid]) {
                     this.visibleChildrenLengthMap[child.oid] = {
                         tmodel: child,
-                        visibleCount: child.visibleChildren.length
+                        previous: undefined
                     };
                 }
             }
 
             this.addToLocationList(child);
 
-            if (!TModelUtil.isXDefined(child)) {
-                child.actualValues.x = child.x;
-            }
-            if (!TModelUtil.isYDefined(child)) {
-                child.actualValues.y = child.y;
-            }
+            this.applyFlowPosition(child);
 
             this.catchupNoDomLayoutTargets(child);
 
@@ -358,7 +366,6 @@ class LocationManager {
                 job.layoutEpoch = container.layoutEpoch;
 
                 const allChildrenList = this.calcChildren(container);
-
                 if (container.childrenUpdateFlag) {
                     container.childrenUpdateFlag = false;
                     if (container.targets['onChildrenChange']) {
@@ -400,10 +407,16 @@ class LocationManager {
 
     processAfterStack() {
         for (const key in this.visibleChildrenLengthMap) {
-            const {tmodel, visibleCount} = this.visibleChildrenLengthMap[key];
-            if (tmodel.isVisible() && (visibleCount !== tmodel.visibleChildren.length || tmodel.visibleChildren.length === 0)) {
+            const entry = this.visibleChildrenLengthMap[key];
+            const { tmodel, previous } = entry;
+            if (!tmodel.isVisible()) {
+                continue;
+            }
+            const current = tmodel.visibleChildren;
+            // Scrolling one row often replaces a child without changing the count.
+            if (!previous || previous.length !== current.length || current.some((row, i) => row !== previous[i])) {
+                entry.previous = current.slice();
                 this.runEventTargets(tmodel, ['onVisibleChildrenChange']);
-                this.visibleChildrenLengthMap[key].visibleCount = tmodel.visibleChildren.length;
             }
         }
         for (const key in this.updatedContainerMap) {
@@ -426,8 +439,7 @@ class LocationManager {
         }
 
         if (BracketGenerator.bracketMap[container.oid]) {
-            delete BracketGenerator.bracketMap[container.oid];
-            delete BracketGenerator.pageMap[container.oid];
+            BracketGenerator.release(container);
         }
 
         // A renderer can expose a flattened draw list through getChildren()
@@ -464,17 +476,12 @@ class LocationManager {
             if (child.targets['onVisibleChildrenChange'] && !this.visibleChildrenLengthMap[child.oid]) {
                 this.visibleChildrenLengthMap[child.oid] = {
                     tmodel: child,
-                    visibleCount: child.visibleChildren.length
+                    previous: undefined
                 };
             }
         }
 
-        if (!TModelUtil.isXDefined(child)) {
-            child.actualValues.x = child.x;
-        }
-        if (!TModelUtil.isYDefined(child)) {
-            child.actualValues.y = child.y;
-        }
+        this.applyFlowPosition(child);
 
         this.catchupNoDomLayoutTargets(child);
 
@@ -511,6 +518,19 @@ class LocationManager {
         }
     }
 
+    // Flow can move a child without going through val(). Invalidate only
+    // the children whose final coordinates changed after wrapping.
+    applyFlowPosition(child) {
+        const values = child.actualValues;
+        const x = TModelUtil.isXDefined(child) ? values.x : child.x;
+        const y = TModelUtil.isYDefined(child) ? values.y : child.y;
+        if (values.x !== x || values.y !== y) {
+            values.x = x;
+            values.y = y;
+            VisibilityUtil.geometryChanged(child);
+        }
+    }
+
     calcNextLightweightLocation(child, container, viewport) {
         viewport.setLocation();
 
@@ -519,13 +539,7 @@ class LocationManager {
             viewport.setLocation();
         }
 
-        if (!TModelUtil.isXDefined(child)) {
-            child.actualValues.x = child.x;
-        }
-
-        if (!TModelUtil.isYDefined(child)) {
-            child.actualValues.y = child.y;
-        }
+        this.applyFlowPosition(child);
 
         this.catchupNoDomLayoutTargets(child);
 
@@ -577,7 +591,8 @@ class LocationManager {
 
         ScheduleUtil.pauseResumeSchedule(tmodel);
 
-        if (tmodel.type !== 'BI' && tmodel.isVisible() && tmodel.isInFlow() && tmodel.getParent()) {
+        if (tmodel.type !== 'BI' && nowVisible && tmodel.isInFlow() && tmodel.getParent() &&
+                (tmodel.visibilityStatus.selfVisible !== false || tmodel.getVisibilityState() === 1)) {
             tmodel.getParent().visibleChildren.push(tmodel);
         }
     }
